@@ -43,7 +43,7 @@ services:
     ports: ["127.0.0.1:${GATEWAY_B_PORT:-16603}:8080"]
 
   postgres:
-    image: postgres:18-alpine
+    image: postgres:19-alpine
     restart: unless-stopped
     environment:
       POSTGRES_USER: gateway
