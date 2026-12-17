@@ -94,59 +94,63 @@ pub(super) fn import_projects(
     projects: &mut Vec<ProjectRow>,
     guardrails: &[GuardrailRow],
     now: DateTime<Utc>,
+    skip: bool,
 ) -> R<(Changes, HashSet<Uuid>)> {
     let (mut changes, mut changed, mut claimed) = (Changes::default(), HashSet::new(), HashSet::new());
     let file_ids: HashSet<Uuid> = docs.iter().filter_map(|d| d.id).collect();
     for d in docs {
-        let name = d.name.trim().to_string();
-        let what = format!("project '{name}'");
-        if name.is_empty() || name.len() > 100 {
-            return Err(bad(format!("{what}: the name must be 1-100 characters")));
-        }
-        let description = d.description.as_deref().map(str::trim).filter(|x| !x.is_empty()).map(str::to_string);
-        if description.as_ref().is_some_and(|x| x.len() > 1000) {
-            return Err(bad(format!("{what}: the description can be at most 1000 characters")));
-        }
-        check_budget(d.max_budget_usd, d.budget_period.as_deref()).map_err(|e| bad(format!("{what}: {}", e.1)))?;
-        let guardrail_ids = guardrail_ids(&d.guardrails, guardrails, &what)?;
-        let found =
-            d.id.and_then(|id| projects.iter().position(|x| x.id == id))
-                .or_else(|| projects.iter().position(|x| x.name == name && !claimed.contains(&x.id) && !file_ids.contains(&x.id)));
-        let row = |id: Uuid, spend_reset_at: Option<DateTime<Utc>>, created_at: DateTime<Utc>| ProjectRow {
-            id,
-            name: name.clone(),
-            description: description.clone(),
-            enabled: d.enabled,
-            max_budget_usd: d.max_budget_usd,
-            budget_period: d.budget_period.clone(),
-            spend_reset_at,
-            guardrail_ids: guardrail_ids.clone(),
-            web_search: d.web_search,
-            prompt_logging: d.prompt_logging,
-            created_at,
-            updated_at: now,
-        };
-        match found {
-            Some(ix) => {
-                claim(&mut claimed, projects[ix].id, &what)?;
-                let x = &projects[ix];
-                let new = row(x.id, x.spend_reset_at, x.created_at);
-                if project_doc(x, guardrails) == project_doc(&new, guardrails) {
-                    changes.unchanged += 1;
-                } else {
-                    changes.updated.push(if x.name == name { name.clone() } else { format!("{name}, renamed from {}", x.name) });
+        super::entry(skip, &mut changes.skipped, || {
+            let name = d.name.trim().to_string();
+            let what = format!("project '{name}'");
+            if name.is_empty() || name.len() > 100 {
+                return Err(bad(format!("{what}: the name must be 1-100 characters")));
+            }
+            let description = d.description.as_deref().map(str::trim).filter(|x| !x.is_empty()).map(str::to_string);
+            if description.as_ref().is_some_and(|x| x.len() > 1000) {
+                return Err(bad(format!("{what}: the description can be at most 1000 characters")));
+            }
+            check_budget(d.max_budget_usd, d.budget_period.as_deref()).map_err(|e| bad(format!("{what}: {}", e.1)))?;
+            let guardrail_ids = guardrail_ids(&d.guardrails, guardrails, &what)?;
+            let found =
+                d.id.and_then(|id| projects.iter().position(|x| x.id == id))
+                    .or_else(|| projects.iter().position(|x| x.name == name && !claimed.contains(&x.id) && !file_ids.contains(&x.id)));
+            let row = |id: Uuid, spend_reset_at: Option<DateTime<Utc>>, created_at: DateTime<Utc>| ProjectRow {
+                id,
+                name: name.clone(),
+                description: description.clone(),
+                enabled: d.enabled,
+                max_budget_usd: d.max_budget_usd,
+                budget_period: d.budget_period.clone(),
+                spend_reset_at,
+                guardrail_ids: guardrail_ids.clone(),
+                web_search: d.web_search,
+                prompt_logging: d.prompt_logging,
+                created_at,
+                updated_at: now,
+            };
+            match found {
+                Some(ix) => {
+                    claim(&mut claimed, projects[ix].id, &what)?;
+                    let x = &projects[ix];
+                    let new = row(x.id, x.spend_reset_at, x.created_at);
+                    if project_doc(x, guardrails) == project_doc(&new, guardrails) {
+                        changes.unchanged += 1;
+                    } else {
+                        changes.updated.push(if x.name == name { name.clone() } else { format!("{name}, renamed from {}", x.name) });
+                        changed.insert(new.id);
+                        projects[ix] = new;
+                    }
+                }
+                None => {
+                    let new = row(d.id.unwrap_or_else(Uuid::now_v7), None, now);
+                    claimed.insert(new.id);
                     changed.insert(new.id);
-                    projects[ix] = new;
+                    changes.created.push(name.clone());
+                    projects.push(new);
                 }
             }
-            None => {
-                let new = row(d.id.unwrap_or_else(Uuid::now_v7), None, now);
-                claimed.insert(new.id);
-                changed.insert(new.id);
-                changes.created.push(name.clone());
-                projects.push(new);
-            }
-        }
+            Ok(())
+        })?;
     }
     let mut names = HashSet::new();
     if let Some(p) = projects.iter().find(|p| !names.insert(p.name.as_str())) {
@@ -232,116 +236,124 @@ pub(super) fn import_keys(
     guardrails: &[GuardrailRow],
     changed: &mut HashSet<Uuid>,
     now: DateTime<Utc>,
+    skip: bool,
 ) -> R<(Changes, HashSet<Uuid>, HashSet<Uuid>)> {
     let (mut changes, mut created, mut claimed) = (Changes::default(), HashSet::new(), HashSet::new());
     for d in docs {
-        let name = d.name.trim().to_string();
-        let what = format!("key '{name}'");
-        if name.is_empty() || name.len() > 200 {
-            return Err(bad(format!("{what}: the name must be 1-200 characters")));
-        }
-        let hash = hex::decode(d.key_hash.trim())
-            .ok()
-            .filter(|h| h.len() == 32)
-            .ok_or_else(|| bad(format!("{what}: key_hash must be 64 hex digits")))?;
-        let prefix = d.key_prefix.trim().to_string();
-        if prefix.is_empty() || prefix.len() > 64 {
-            return Err(bad(format!("{what}: key_prefix must be 1-64 characters")));
-        }
-        if d.rpm_limit.is_some_and(|v| v < 1) || d.tpm_limit.is_some_and(|v| v < 1) {
-            return Err(bad(format!("{what}: limits must be positive")));
-        }
-        check_budget(d.max_budget_usd, d.budget_period.as_deref()).map_err(|e| bad(format!("{what}: {}", e.1)))?;
-        let project = match d.project.as_deref().map(str::trim) {
-            None => None,
-            Some(p) => Some(
-                projects
-                    .iter()
-                    .find(|x| x.name == p)
-                    .ok_or_else(|| bad(format!("{what} is in project '{p}', which is neither in the file nor on this gateway")))?,
-            ),
-        };
-        match (project, d.scope) {
-            (Some(_), s) if !s.fits_project() => {
-                return Err(bad(format!("{what}: a key with the {} scope stays outside projects", s.as_str())));
+        super::entry(skip, &mut changes.skipped, || {
+            let name = d.name.trim().to_string();
+            let what = format!("key '{name}'");
+            if name.is_empty() || name.len() > 200 {
+                return Err(bad(format!("{what}: the name must be 1-200 characters")));
             }
-            (None, KeyScope::Project) => return Err(bad(format!("{what}: a key with the project scope needs a project"))),
-            _ => {}
-        }
-        let mut models = d.allowed_models.clone();
-        if models.iter().any(|m| !valid_model_name(m)) {
-            return Err(bad(format!("{what}: invalid model name in allowed_models")));
-        }
-        models.sort();
-        models.dedup();
-        let tags = normalize_tags(d.allowed_tags.clone()).map_err(|e| bad(format!("{what}: {e}")))?;
-        let guardrail_ids = guardrail_ids(&d.guardrails, guardrails, &what)?;
-        let found = d.id.and_then(|id| keys.iter().position(|k| k.id == id)).or_else(|| keys.iter().position(|k| k.key_hash == hash));
-        let fill = |k: &mut VirtualKey| {
-            k.name = name.clone();
-            k.scope = d.scope;
-            k.project_id = project.map(|p| p.id);
-            k.project_active = project.is_none_or(|p| p.enabled);
-            k.allowed_models = models.clone();
-            k.allowed_tags = tags.clone();
-            k.rpm_limit = d.rpm_limit;
-            k.tpm_limit = d.tpm_limit;
-            k.max_budget_usd = d.max_budget_usd;
-            k.budget_period = d.budget_period.clone();
-            k.enabled = d.enabled;
-            k.expires_at = d.expires_at;
-            k.metadata = d.metadata.clone();
-            k.guardrail_ids = guardrail_ids.clone();
-            k.web_search = d.web_search;
-            k.prompt_logging = d.prompt_logging;
-            k.updated_at = now;
-        };
-        match found {
-            Some(ix) => {
-                claim(&mut claimed, keys[ix].id, &what)?;
-                // Its own secret stays: one regenerated since the export is not brought back.
-                let before = key_doc(&keys[ix], projects, guardrails);
-                fill(&mut keys[ix]);
-                if key_doc(&keys[ix], projects, guardrails) == before {
-                    changes.unchanged += 1;
-                } else {
-                    changes.updated.push(if before.name == name { name.clone() } else { format!("{name}, renamed from {}", before.name) });
-                    changed.insert(keys[ix].id);
+            let hash = hex::decode(d.key_hash.trim())
+                .ok()
+                .filter(|h| h.len() == 32)
+                .ok_or_else(|| bad(format!("{what}: key_hash must be 64 hex digits")))?;
+            let prefix = d.key_prefix.trim().to_string();
+            if prefix.is_empty() || prefix.len() > 64 {
+                return Err(bad(format!("{what}: key_prefix must be 1-64 characters")));
+            }
+            if d.rpm_limit.is_some_and(|v| v < 1) || d.tpm_limit.is_some_and(|v| v < 1) {
+                return Err(bad(format!("{what}: limits must be positive")));
+            }
+            check_budget(d.max_budget_usd, d.budget_period.as_deref()).map_err(|e| bad(format!("{what}: {}", e.1)))?;
+            let project = match d.project.as_deref().map(str::trim) {
+                None => None,
+                Some(p) => Some(
+                    projects
+                        .iter()
+                        .find(|x| x.name == p)
+                        .ok_or_else(|| bad(format!("{what} is in project '{p}', which is neither in the file nor on this gateway")))?,
+                ),
+            };
+            match (project, d.scope) {
+                (Some(_), s) if !s.fits_project() => {
+                    return Err(bad(format!("{what}: a key with the {} scope stays outside projects", s.as_str())));
+                }
+                (None, KeyScope::Project) => return Err(bad(format!("{what}: a key with the project scope needs a project"))),
+                _ => {}
+            }
+            let mut models = d.allowed_models.clone();
+            if models.iter().any(|m| !valid_model_name(m)) {
+                return Err(bad(format!("{what}: invalid model name in allowed_models")));
+            }
+            models.sort();
+            models.dedup();
+            let tags = normalize_tags(d.allowed_tags.clone()).map_err(|e| bad(format!("{what}: {e}")))?;
+            let guardrail_ids = guardrail_ids(&d.guardrails, guardrails, &what)?;
+            let found = d.id.and_then(|id| keys.iter().position(|k| k.id == id)).or_else(|| keys.iter().position(|k| k.key_hash == hash));
+            let fill = |k: &mut VirtualKey| {
+                k.name = name.clone();
+                k.scope = d.scope;
+                k.project_id = project.map(|p| p.id);
+                k.project_active = project.is_none_or(|p| p.enabled);
+                k.allowed_models = models.clone();
+                k.allowed_tags = tags.clone();
+                k.rpm_limit = d.rpm_limit;
+                k.tpm_limit = d.tpm_limit;
+                k.max_budget_usd = d.max_budget_usd;
+                k.budget_period = d.budget_period.clone();
+                k.enabled = d.enabled;
+                k.expires_at = d.expires_at;
+                k.metadata = d.metadata.clone();
+                k.guardrail_ids = guardrail_ids.clone();
+                k.web_search = d.web_search;
+                k.prompt_logging = d.prompt_logging;
+                k.updated_at = now;
+            };
+            match found {
+                Some(ix) => {
+                    claim(&mut claimed, keys[ix].id, &what)?;
+                    // Its own secret stays: one regenerated since the export is not brought back.
+                    let before = key_doc(&keys[ix], projects, guardrails);
+                    fill(&mut keys[ix]);
+                    if key_doc(&keys[ix], projects, guardrails) == before {
+                        changes.unchanged += 1;
+                    } else {
+                        changes.updated.push(if before.name == name {
+                            name.clone()
+                        } else {
+                            format!("{name}, renamed from {}", before.name)
+                        });
+                        changed.insert(keys[ix].id);
+                    }
+                }
+                None => {
+                    let mut k = VirtualKey {
+                        id: d.id.unwrap_or_else(Uuid::now_v7),
+                        name: String::new(),
+                        key_hash: hash,
+                        key_prefix: prefix,
+                        scope: KeyScope::Inference,
+                        project_id: None,
+                        project_active: true,
+                        allowed_models: Vec::new(),
+                        allowed_tags: Vec::new(),
+                        rpm_limit: None,
+                        tpm_limit: None,
+                        max_budget_usd: None,
+                        budget_period: None,
+                        spend_usd: 0.0,
+                        spend_reset_at: None,
+                        enabled: true,
+                        expires_at: None,
+                        metadata: json!({}),
+                        guardrail_ids: Vec::new(),
+                        web_search: true,
+                        prompt_logging: false,
+                        created_at: now,
+                        updated_at: now,
+                    };
+                    fill(&mut k);
+                    claimed.insert(k.id);
+                    created.insert(k.id);
+                    changes.created.push(name.clone());
+                    keys.push(k);
                 }
             }
-            None => {
-                let mut k = VirtualKey {
-                    id: d.id.unwrap_or_else(Uuid::now_v7),
-                    name: String::new(),
-                    key_hash: hash,
-                    key_prefix: prefix,
-                    scope: KeyScope::Inference,
-                    project_id: None,
-                    project_active: true,
-                    allowed_models: Vec::new(),
-                    allowed_tags: Vec::new(),
-                    rpm_limit: None,
-                    tpm_limit: None,
-                    max_budget_usd: None,
-                    budget_period: None,
-                    spend_usd: 0.0,
-                    spend_reset_at: None,
-                    enabled: true,
-                    expires_at: None,
-                    metadata: json!({}),
-                    guardrail_ids: Vec::new(),
-                    web_search: true,
-                    prompt_logging: false,
-                    created_at: now,
-                    updated_at: now,
-                };
-                fill(&mut k);
-                claimed.insert(k.id);
-                created.insert(k.id);
-                changes.created.push(name.clone());
-                keys.push(k);
-            }
-        }
+            Ok(())
+        })?;
     }
     let mut hashes = HashSet::new();
     if let Some(k) = keys.iter().find(|k| !hashes.insert(k.key_hash.as_slice())) {
@@ -359,7 +371,7 @@ mod tests {
             .unwrap();
         k.id = Some(Uuid::now_v7());
         let mut keys = Vec::new();
-        import_keys(vec![k], &mut keys, &[], &[], &mut HashSet::new(), Utc::now()).unwrap();
+        import_keys(vec![k], &mut keys, &[], &[], &mut HashSet::new(), Utc::now(), false).unwrap();
         keys.pop().unwrap()
     }
 
@@ -382,7 +394,7 @@ mod tests {
         let new = json!({ "name": "c", "key_hash": hex::encode([3; 32]), "key_prefix": "sk-gw-…", "rpm_limit": 5 });
         let docs: Vec<KeyDoc> = [renamed, by_hash, new].into_iter().map(|v| serde_json::from_value(v).unwrap()).collect();
         let mut changed = HashSet::new();
-        let (changes, created, matched) = import_keys(docs, &mut keys, &[], &[], &mut changed, Utc::now()).unwrap();
+        let (changes, created, matched) = import_keys(docs, &mut keys, &[], &[], &mut changed, Utc::now(), false).unwrap();
         assert_eq!(
             (changes.created, changes.updated, changes.unchanged),
             (vec!["c".to_string()], vec!["a2, renamed from a".to_string()], 1)
@@ -393,11 +405,12 @@ mod tests {
 
         // Two keys cannot share a secret, and a project key needs its project.
         let twin = json!({ "name": "d", "key_hash": hex::encode([2; 32]), "key_prefix": "x", "id": Uuid::now_v7() });
-        let e = import_keys(vec![serde_json::from_value(twin).unwrap()], &mut keys.clone(), &[], &[], &mut HashSet::new(), Utc::now());
+        let e =
+            import_keys(vec![serde_json::from_value(twin).unwrap()], &mut keys.clone(), &[], &[], &mut HashSet::new(), Utc::now(), false);
         assert!(e.is_ok(), "matched by id first: an unknown id with a known secret is that key");
         let scoped = json!({ "name": "e", "key_hash": hex::encode([4; 32]), "key_prefix": "x", "scope": "project" });
-        let e =
-            import_keys(vec![serde_json::from_value(scoped).unwrap()], &mut keys, &[], &[], &mut HashSet::new(), Utc::now()).unwrap_err();
+        let e = import_keys(vec![serde_json::from_value(scoped).unwrap()], &mut keys, &[], &[], &mut HashSet::new(), Utc::now(), false)
+            .unwrap_err();
         assert!(e.1.contains("needs a project"));
     }
 }

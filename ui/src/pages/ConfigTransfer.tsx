@@ -8,6 +8,8 @@ interface Changes {
   updated: string[];
   /** Entries of the file that match one here that is already the same. */
   unchanged: number;
+  /** Entries of the file left out because they do not fit this gateway, each as why. */
+  skipped: string[];
 }
 
 type SectionKey =
@@ -129,8 +131,8 @@ function only(doc: unknown, on: Set<SectionKey>): unknown {
 const nothingChanges = (r: ImportResult, on: Iterable<SectionKey>) =>
   [...on].every((k) => !r[k] || r[k].created.length + r[k].updated.length === 0);
 
-/** Per section: how many entries the file has, and how many are new, updated and unchanged; the
- *  names unfold under each row. */
+/** Per section: how many entries the file has, and how many are new, updated, unchanged and
+ *  skipped; the names, and why entries are skipped, unfold under each row. */
 function Summary({ result, counts, on }: { result: ImportResult; counts: Partial<Record<SectionKey, number>>; on: Set<SectionKey> }) {
   const [open, setOpen] = useState<SectionKey | null>(null);
   // Keys follow renamed models even when the file has none of them.
@@ -145,12 +147,14 @@ function Summary({ result, counts, on }: { result: ImportResult; counts: Partial
             <th className="num">New</th>
             <th className="num">Updated</th>
             <th className="num">Unchanged</th>
+            <th className="num">Skipped</th>
           </tr>
         </thead>
         <tbody>
           {rows.map((s) => {
-            const c = result[s.key] ?? { created: [], updated: [], unchanged: 0 };
-            const names = c.created.length + c.updated.length > 0;
+            const c = result[s.key] ?? { created: [], updated: [], unchanged: 0, skipped: [] };
+            const skipped = c.skipped ?? [];
+            const names = c.created.length + c.updated.length + skipped.length > 0;
             return (
               <Fragment key={s.key}>
                 <tr>
@@ -172,10 +176,11 @@ function Summary({ result, counts, on }: { result: ImportResult; counts: Partial
                   <td className="num">{c.created.length || ""}</td>
                   <td className="num">{c.updated.length || ""}</td>
                   <td className="num muted">{c.unchanged || ""}</td>
+                  <td className="num transfer-skipped">{skipped.length || ""}</td>
                 </tr>
                 {open === s.key && (
                   <tr className="transfer-names">
-                    <td colSpan={5}>
+                    <td colSpan={6}>
                       <ul>
                         {c.created.map((n) => (
                           <li key={`n-${n}`}>
@@ -185,6 +190,11 @@ function Summary({ result, counts, on }: { result: ImportResult; counts: Partial
                         {c.updated.map((n) => (
                           <li key={`u-${n}`}>
                             <span className="mono">{n}</span> <span className="muted small">updated</span>
+                          </li>
+                        ))}
+                        {skipped.map((why) => (
+                          <li key={`s-${why}`}>
+                            <span className="transfer-skipped small">skipped</span> {why}
                           </li>
                         ))}
                       </ul>
@@ -199,6 +209,9 @@ function Summary({ result, counts, on }: { result: ImportResult; counts: Partial
     </div>
   );
 }
+
+/** How many entries of the file are left out because they do not fit this gateway. */
+const skippedCount = (r: ImportResult) => SECTIONS.reduce((n, s) => n + (r[s.key]?.skipped?.length ?? 0), 0);
 
 /** What needs a secret entered after an import, with where to enter it. */
 function Secrets({ result }: { result: ImportResult }) {
@@ -285,7 +298,7 @@ export function ConfigTransfer() {
     if (!importOn.size) return setPreview(null);
     let current = true;
     setBusy(true);
-    api<ImportResult>("/config/import?dry_run=true", { method: "POST", json: only(file.doc, importOn) })
+    api<ImportResult>("/config/import?dry_run=true&skip_invalid=true", { method: "POST", json: only(file.doc, importOn) })
       .then((r) => {
         if (!current) return;
         setPreview(r);
@@ -306,7 +319,7 @@ export function ConfigTransfer() {
     if (!file) return;
     setBusy(true);
     try {
-      const result = await api<ImportResult>("/config/import", { method: "POST", json: only(file.doc, importOn) });
+      const result = await api<ImportResult>("/config/import?skip_invalid=true", { method: "POST", json: only(file.doc, importOn) });
       setDone({ result, counts: file.counts, on: importOn });
       reset();
       setError(null);
@@ -324,7 +337,8 @@ export function ConfigTransfer() {
         The configuration as one JSON file, to back it up or move it to another gateway. Secrets are never exported: after an import, enter
         those of new credentials, MCP servers and A2A agents again. Keys come with the hash of their secret, so imported keys work with the
         same secret; an existing key keeps its own. An import updates what has the same id, or else what matches by name, and adds the rest;
-        it never deletes anything. Renames carry over: routers, keys and descriptions of a renamed model follow the new name.
+        it never deletes anything. Entries that do not fit this gateway, such as a deployment limited to a project it lacks, are left out
+        and listed. Renames carry over: routers, keys and descriptions of a renamed model follow the new name.
       </p>
       <ErrorBanner error={error} onDismiss={() => setError(null)} />
 
@@ -352,6 +366,12 @@ export function ConfigTransfer() {
             <>
               {nothingChanges(preview, importOn) && (
                 <p className="muted">Nothing to change: this gateway already matches these sections of the file.</p>
+              )}
+              {skippedCount(preview) > 0 && (
+                <p className="small transfer-skipped">
+                  {skippedCount(preview) === 1 ? "1 entry does" : `${skippedCount(preview)} entries do`} not fit this gateway and will be
+                  left out; the rest imports. Open a section to see why.
+                </p>
               )}
               <Summary result={preview} counts={file.counts} on={importOn} />
               <Secrets result={preview} />

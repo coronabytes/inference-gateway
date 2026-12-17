@@ -1494,6 +1494,15 @@
             "schema": {
               "type": "boolean"
             }
+          },
+          {
+            "name": "skip_invalid",
+            "in": "query",
+            "description": "Leave out the entries that do not fit this gateway, such as a deployment limited to a\nproject it lacks, and what names them, and import the rest. Each is listed, with why, in its\nsection's `skipped`. Without it, such an entry fails the import.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
           }
         ],
         "requestBody": {
@@ -13506,7 +13515,8 @@
         "required": [
           "created",
           "updated",
-          "unchanged"
+          "unchanged",
+          "skipped"
         ],
         "properties": {
           "created": {
@@ -13525,6 +13535,13 @@
             "type": "integer",
             "description": "Entries of the file that match one here that is already the same.",
             "minimum": 0
+          },
+          "skipped": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "With `skip_invalid`: entries of the file left out, each as why."
           }
         }
       },

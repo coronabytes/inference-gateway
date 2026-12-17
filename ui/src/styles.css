@@ -3686,6 +3686,9 @@ tr.clickable:hover td {
   margin: 0;
   padding-left: 18px;
 }
+.transfer-skipped {
+  color: var(--warning-text);
+}
 
 /* Dropdown with search (SearchSelect): drawn by the app, so it matches when open */
 .select {
