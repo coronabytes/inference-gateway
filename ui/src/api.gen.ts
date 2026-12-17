@@ -4048,6 +4048,8 @@ export interface components {
             updated: string[];
             /** @description Entries of the file that match one here that is already the same. */
             unchanged: number;
+            /** @description With `skip_invalid`: entries of the file left out, each as why. */
+            skipped: string[];
         };
         /** @description What an import changed, or would change with `dry_run`, section by section. */
         ImportResult: {
@@ -6521,6 +6523,12 @@ export interface operations {
         parameters: {
             query?: {
                 dry_run?: boolean;
+                /**
+                 * @description Leave out the entries that do not fit this gateway, such as a deployment limited to a
+                 *     project it lacks, and what names them, and import the rest. Each is listed, with why, in its
+                 *     section's `skipped`. Without it, such an entry fails the import.
+                 */
+                skip_invalid?: boolean;
             };
             header?: never;
             path?: never;

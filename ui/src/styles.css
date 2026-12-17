@@ -1,8 +1,8 @@
 /* A dark "space" palette matching the galaxy on the sign-in screen and behind every page, and a
    light one over a soft blue and purple gradient. The top bar switches them
    (data-theme on <html>); sign-in is always dark. Panels are glass over the backdrop, dark or light
-   with the theme (--glass-*): frosted in the light theme, clear (unblurred) in the dark one, where
-   only the bars and dialogs are frosted (--blur). */
+   with the theme (--glass-*), and clear: only the bars, popups and dialogs, which content scrolls
+   under, are frosted (--blur, and --glass-blur for the light theme's popups). */
 :root,
 :root[data-theme="light"] .login {
   color-scheme: dark;
@@ -49,7 +49,7 @@
   --sky-opacity: 0.6;
   --veil: rgba(3, 5, 11, 0.5);
   /* Clear dark glass panels: the galaxy shows through them unblurred, with a faint edge and a soft
-     shadow. The light theme frosts its glass. */
+     shadow. */
   --glass-blur: none;
   --glass-edge: rgba(200, 215, 255, 0.1);
   --glass-shadow: 0 10px 30px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.05);
@@ -99,7 +99,7 @@
   --shadow: rgba(24, 34, 80, 0.16);
   --sky-opacity: 1;
   --veil: rgba(243, 245, 251, 0.2);
-  /* Light glass: it brightens what is behind it, with a white edge. */
+  /* Light glass: white, with a white edge; its popups frost what is behind them. */
   --glass-blur: blur(18px) saturate(1.6);
   --scrim-blur: blur(4px);
   --glass-edge: rgba(255, 255, 255, 0.75);
@@ -187,15 +187,17 @@ a:hover {
     radial-gradient(60% 55% at 90% 100%, rgba(160, 120, 255, 0.36), transparent 70%),
     linear-gradient(135deg, #e7ecff 0%, #f0eeff 55%, #f7f1ff 100%);
 }
-/* Panels are glass, in each theme's own (--glass-*). Nested ones (a table inside a card) stay
-   clear, so nothing is blurred twice. */
+/* Panels are glass, in each theme's own edge and shadow (--glass-*), but they blur nothing: all
+   that is ever behind them is the fixed backdrop, which a blur barely changes, while a blur on
+   every panel is redrawn on every frame of a scroll, which made long pages such as the model hub
+   stutter on laptops. What content scrolls under (the top bar, the pinned bands, popups and
+   dialogs) is still frosted. */
 :is(.card, .tile, .chart, .empty-card),
 .table-wrap:not(.card *) {
   border-color: var(--glass-edge);
   box-shadow: var(--glass-shadow);
-  backdrop-filter: var(--glass-blur);
 }
-/* Popups float as frosted glass too, a little more opaque so the page behind stays out of the way. */
+/* Popups float as frosted glass, a little more opaque so the page behind stays out of the way. */
 :root[data-theme="light"] .select-popup {
   background: rgba(255, 255, 255, 0.8);
   border-color: var(--glass-edge);
@@ -3685,6 +3687,9 @@ tr.clickable:hover td {
 .transfer-secrets {
   margin: 0;
   padding-left: 18px;
+}
+.transfer-skipped {
+  color: var(--warning-text);
 }
 
 /* Dropdown with search (SearchSelect): drawn by the app, so it matches when open */

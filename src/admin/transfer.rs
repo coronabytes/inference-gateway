@@ -32,7 +32,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use axum::{
     Extension, Json,
     extract::{Query, State},
-    http::header,
+    http::{StatusCode, header},
     response::IntoResponse,
 };
 use chrono::{DateTime, Utc};
@@ -346,6 +346,11 @@ pub(super) async fn export(State(state): State<AppState>, Query(q): Query<Export
 pub(crate) struct ImportQuery {
     #[serde(default)]
     dry_run: bool,
+    /// Leave out the entries that do not fit this gateway, such as a deployment limited to a
+    /// project it lacks, and what names them, and import the rest. Each is listed, with why, in its
+    /// section's `skipped`. Without it, such an entry fails the import.
+    #[serde(default)]
+    skip_invalid: bool,
 }
 
 /// What an import changes in one section.
@@ -356,6 +361,20 @@ struct Changes {
     updated: Vec<String>,
     /// Entries of the file that match one here that is already the same.
     unchanged: usize,
+    /// With `skip_invalid`: entries of the file left out, each as why.
+    skipped: Vec<String>,
+}
+
+/// Checks and applies one entry of the file. With `skip`, an entry that does not fit this gateway
+/// is left out and noted in `skipped`, and the import goes on; otherwise it fails the import.
+fn entry(skip: bool, skipped: &mut Vec<String>, f: impl FnOnce() -> R<()>) -> R<()> {
+    match f() {
+        Err(AdminError(status, why)) if skip && status == StatusCode::BAD_REQUEST => {
+            skipped.push(why);
+            Ok(())
+        }
+        r => r,
+    }
 }
 
 /// Whether a credential does not work without a secret. OpenAI-compatible servers may need none,
@@ -436,7 +455,7 @@ pub(super) async fn import(
     )?;
     let (mut servers, mut agents, mut tool_routers) =
         tokio::try_join!(db::list_mcp_servers(&state.db), db::list_a2a_agents(&state.db), db::list_tool_routers(&state.db))?;
-    let now = Utc::now();
+    let (now, skip) = (Utc::now(), q.skip_invalid);
 
     // Credentials: by id, then by name. Existing ones keep their secrets; new ones get none.
     let (mut cred_changes, mut needs_secrets) = (Changes::default(), Vec::new());
@@ -444,69 +463,72 @@ pub(super) async fn import(
     let file_ids: HashSet<Uuid> = doc.credentials.iter().filter_map(|c| c.id).collect();
     let mut seen = HashSet::new();
     for c in doc.credentials {
-        let name = c.name.trim().to_string();
-        if name.is_empty() || name.len() > 100 {
-            return Err(bad(format!("credential '{name}': the name must be 1-100 characters")));
-        }
-        if !seen.insert(name.clone()) {
-            return Err(bad(format!("credential '{name}' is in the file twice")));
-        }
-        let what = format!("credential '{name}'");
-        let provider = ProviderKind::parse(&c.provider).ok_or_else(|| bad(format!("{what}: unknown provider '{}'", c.provider)))?;
-        let settings = clean_settings(&state, provider, c.settings).map_err(about(&what))?;
-        let found =
-            c.id.and_then(|id| creds.iter().position(|x| x.id == id))
-                .or_else(|| creds.iter().position(|x| x.name == name && !claimed.contains(&x.id) && !file_ids.contains(&x.id)));
-        match found {
-            Some(ix) if creds[ix].provider != provider.as_str() => {
-                let x = &creds[ix];
-                return Err(bad(format!("{what} is for {} on this gateway but for {} in the file", x.provider, provider.as_str())));
+        entry(skip, &mut cred_changes.skipped, || {
+            let name = c.name.trim().to_string();
+            if name.is_empty() || name.len() > 100 {
+                return Err(bad(format!("credential '{name}': the name must be 1-100 characters")));
             }
-            Some(ix) => {
-                claim(&mut claimed, creds[ix].id, &what)?;
-                let x = &mut creds[ix];
-                if x.settings.0 != settings || x.name != name {
-                    let label = if x.name == name { name.clone() } else { format!("{name}, renamed from {}", x.name) };
-                    // Its secrets only go where they went before: an endpoint on another host
-                    // drops them, and the credential needs them entered again.
-                    let moved = settings
-                        .base_url
-                        .as_deref()
-                        .is_some_and(|new| !x.settings.0.base_url.as_deref().is_some_and(|old| crate::util::same_origin(old, new)));
-                    if moved && x.secrets.is_some() {
-                        x.secrets = None;
+            if !seen.insert(name.clone()) {
+                return Err(bad(format!("credential '{name}' is in the file twice")));
+            }
+            let what = format!("credential '{name}'");
+            let provider = ProviderKind::parse(&c.provider).ok_or_else(|| bad(format!("{what}: unknown provider '{}'", c.provider)))?;
+            let settings = clean_settings(&state, provider, c.settings).map_err(about(&what))?;
+            let found =
+                c.id.and_then(|id| creds.iter().position(|x| x.id == id))
+                    .or_else(|| creds.iter().position(|x| x.name == name && !claimed.contains(&x.id) && !file_ids.contains(&x.id)));
+            match found {
+                Some(ix) if creds[ix].provider != provider.as_str() => {
+                    let x = &creds[ix];
+                    return Err(bad(format!("{what} is for {} on this gateway but for {} in the file", x.provider, provider.as_str())));
+                }
+                Some(ix) => {
+                    claim(&mut claimed, creds[ix].id, &what)?;
+                    let x = &mut creds[ix];
+                    if x.settings.0 != settings || x.name != name {
+                        let label = if x.name == name { name.clone() } else { format!("{name}, renamed from {}", x.name) };
+                        // Its secrets only go where they went before: an endpoint on another host
+                        // drops them, and the credential needs them entered again.
+                        let moved = settings
+                            .base_url
+                            .as_deref()
+                            .is_some_and(|new| !x.settings.0.base_url.as_deref().is_some_and(|old| crate::util::same_origin(old, new)));
+                        if moved && x.secrets.is_some() {
+                            x.secrets = None;
+                            needs_secrets.push(name.clone());
+                        }
+                        x.settings = sqlx::types::Json(settings);
+                        x.name = name;
+                        updated_creds.insert(x.id);
+                        cred_changes.updated.push(label);
+                    } else {
+                        cred_changes.unchanged += 1;
+                    }
+                }
+                None => {
+                    let row = CredentialRow {
+                        id: c.id.unwrap_or_else(Uuid::now_v7),
+                        name: name.clone(),
+                        provider: provider.as_str().to_string(),
+                        secrets: None,
+                        settings: sqlx::types::Json(settings),
+                        created_at: now,
+                        updated_at: now,
+                    };
+                    claimed.insert(row.id);
+                    new_creds.insert(row.id);
+                    // One with the environment's identity (Azure, Vertex AI) stores no secret.
+                    let environment = row.settings.0.identity == Some(crate::model::Identity::Environment);
+                    let needs = needs_secret(provider, &row.settings.0);
+                    creds.push(row);
+                    if (!c.secrets.is_empty() || needs) && !environment {
                         needs_secrets.push(name.clone());
                     }
-                    x.settings = sqlx::types::Json(settings);
-                    x.name = name;
-                    updated_creds.insert(x.id);
-                    cred_changes.updated.push(label);
-                } else {
-                    cred_changes.unchanged += 1;
+                    cred_changes.created.push(name);
                 }
             }
-            None => {
-                let row = CredentialRow {
-                    id: c.id.unwrap_or_else(Uuid::now_v7),
-                    name: name.clone(),
-                    provider: provider.as_str().to_string(),
-                    secrets: None,
-                    settings: sqlx::types::Json(settings),
-                    created_at: now,
-                    updated_at: now,
-                };
-                claimed.insert(row.id);
-                new_creds.insert(row.id);
-                // One with the environment's identity (Azure, Vertex AI) stores no secret.
-                let environment = row.settings.0.identity == Some(crate::model::Identity::Environment);
-                let needs = needs_secret(provider, &row.settings.0);
-                creds.push(row);
-                if (!c.secrets.is_empty() || needs) && !environment {
-                    needs_secrets.push(name.clone());
-                }
-                cred_changes.created.push(name);
-            }
-        }
+            Ok(())
+        })?;
     }
     // Names are unique; a rename in the file may take a name another credential here still has.
     let mut names = HashSet::new();
@@ -519,62 +541,65 @@ pub(super) async fn import(
         (Changes::default(), HashSet::new(), HashSet::new(), HashSet::new());
     let file_ids: HashSet<Uuid> = doc.guardrails.iter().filter_map(|g| g.id).collect();
     for g in doc.guardrails {
-        let what = format!("guardrail '{}'", g.name.trim());
-        let provider = GuardrailProvider::parse(&g.provider).ok_or_else(|| bad(format!("{what}: unknown provider '{}'", g.provider)))?;
-        let cred = creds
-            .iter()
-            .find(|c| c.name == g.credential)
-            .ok_or_else(|| bad(format!("{what} uses credential '{}', which is neither in the file nor on this gateway", g.credential)))?;
-        check_credential(provider, &cred.provider).map_err(about(&what))?;
-        let (name, description, config) =
-            check_guardrail(provider, &g.name, g.description.as_deref(), &g.config, g.prices).map_err(about(&what))?;
-        let found =
-            g.id.and_then(|id| guardrails.iter().position(|x| x.id == id))
-                .or_else(|| guardrails.iter().position(|x| x.name == name && !claimed.contains(&x.id) && !file_ids.contains(&x.id)));
-        match found {
-            Some(ix) if guardrails[ix].provider != provider.as_str() => {
-                return Err(bad(format!(
-                    "{what} is for {} on this gateway but for {} in the file",
-                    guardrails[ix].provider,
-                    provider.as_str()
-                )));
-            }
-            Some(ix) => {
-                claim(&mut claimed, guardrails[ix].id, &what)?;
-                let cred_name = cred.name.clone();
-                let x = &mut guardrails[ix];
-                let before = guardrail_doc(x, &cred_name);
-                let renamed = (x.name != name).then(|| x.name.clone());
-                x.name = name.clone();
-                x.description = description;
-                x.credential_id = cred.id;
-                x.config = sqlx::types::Json(config);
-                x.prices = sqlx::types::Json(g.prices.unwrap_or(x.prices.0));
-                if guardrail_doc(x, &cred_name) != before {
-                    changed_guards.insert(x.id);
-                    guard_changes.updated.push(renamed.map_or(name.clone(), |old| format!("{name}, renamed from {old}")));
-                } else {
-                    guard_changes.unchanged += 1;
+        entry(skip, &mut guard_changes.skipped, || {
+            let what = format!("guardrail '{}'", g.name.trim());
+            let provider =
+                GuardrailProvider::parse(&g.provider).ok_or_else(|| bad(format!("{what}: unknown provider '{}'", g.provider)))?;
+            let cred = creds.iter().find(|c| c.name == g.credential).ok_or_else(|| {
+                bad(format!("{what} uses credential '{}', which is neither in the file nor on this gateway", g.credential))
+            })?;
+            check_credential(provider, &cred.provider).map_err(about(&what))?;
+            let (name, description, config) =
+                check_guardrail(provider, &g.name, g.description.as_deref(), &g.config, g.prices).map_err(about(&what))?;
+            let found =
+                g.id.and_then(|id| guardrails.iter().position(|x| x.id == id))
+                    .or_else(|| guardrails.iter().position(|x| x.name == name && !claimed.contains(&x.id) && !file_ids.contains(&x.id)));
+            match found {
+                Some(ix) if guardrails[ix].provider != provider.as_str() => {
+                    return Err(bad(format!(
+                        "{what} is for {} on this gateway but for {} in the file",
+                        guardrails[ix].provider,
+                        provider.as_str()
+                    )));
+                }
+                Some(ix) => {
+                    claim(&mut claimed, guardrails[ix].id, &what)?;
+                    let cred_name = cred.name.clone();
+                    let x = &mut guardrails[ix];
+                    let before = guardrail_doc(x, &cred_name);
+                    let renamed = (x.name != name).then(|| x.name.clone());
+                    x.name = name.clone();
+                    x.description = description;
+                    x.credential_id = cred.id;
+                    x.config = sqlx::types::Json(config);
+                    x.prices = sqlx::types::Json(g.prices.unwrap_or(x.prices.0));
+                    if guardrail_doc(x, &cred_name) != before {
+                        changed_guards.insert(x.id);
+                        guard_changes.updated.push(renamed.map_or(name.clone(), |old| format!("{name}, renamed from {old}")));
+                    } else {
+                        guard_changes.unchanged += 1;
+                    }
+                }
+                None => {
+                    let row = GuardrailRow {
+                        id: g.id.unwrap_or_else(Uuid::now_v7),
+                        name: name.clone(),
+                        description,
+                        provider: provider.as_str().to_string(),
+                        credential_id: cred.id,
+                        config: sqlx::types::Json(config),
+                        prices: sqlx::types::Json(g.prices.unwrap_or_else(|| GuardrailPrices::list(provider))),
+                        created_at: now,
+                        updated_at: now,
+                    };
+                    claimed.insert(row.id);
+                    new_guards.insert(row.id);
+                    guardrails.push(row);
+                    guard_changes.created.push(name);
                 }
             }
-            None => {
-                let row = GuardrailRow {
-                    id: g.id.unwrap_or_else(Uuid::now_v7),
-                    name: name.clone(),
-                    description,
-                    provider: provider.as_str().to_string(),
-                    credential_id: cred.id,
-                    config: sqlx::types::Json(config),
-                    prices: sqlx::types::Json(g.prices.unwrap_or_else(|| GuardrailPrices::list(provider))),
-                    created_at: now,
-                    updated_at: now,
-                };
-                claimed.insert(row.id);
-                new_guards.insert(row.id);
-                guardrails.push(row);
-                guard_changes.created.push(name);
-            }
-        }
+            Ok(())
+        })?;
     }
     let mut names = HashSet::new();
     if let Some(g) = guardrails.iter().find(|g| !names.insert(g.name.as_str())) {
@@ -583,7 +608,7 @@ pub(super) async fn import(
 
     // Projects: by id, then by name, with their guardrails by name as they will be. Before the
     // deployments, which name them.
-    let (project_changes, changed_projects) = access::import_projects(doc.projects, &mut project_rows, &guardrails, now)?;
+    let (project_changes, changed_projects) = access::import_projects(doc.projects, &mut project_rows, &guardrails, now, skip)?;
     let projects: HashMap<Uuid, String> = project_rows.iter().map(|p| (p.id, p.name.clone())).collect();
 
     // Deployments: by id, then by model name, credential and upstream model.
@@ -592,93 +617,100 @@ pub(super) async fn import(
     let (mut renames, mut left) = (Vec::new(), Vec::new());
     let file_ids = ids_in(&doc.deployments);
     for mut m in doc.deployments {
-        let model = m.get("model_name").and_then(Value::as_str).unwrap_or("?").to_string();
-        let file_id = take_id(&mut m, &format!("deployment '{model}'"))?;
-        let Some(Value::String(cred_name)) = m.remove("credential") else {
-            return Err(bad(format!("deployment '{model}': credential (the credential's name) is required")));
-        };
-        let cred = creds
-            .iter()
-            .find(|c| c.name == cred_name)
-            .ok_or_else(|| {
-                bad(format!("deployment '{model}' uses credential '{cred_name}', which is neither in the file nor on this gateway"))
-            })?
-            .clone();
-        m.insert("credential_id".into(), json!(cred.id));
-        // By name, to this gateway's projects; left out, an existing deployment keeps its own.
-        if m.contains_key("project_ids") {
-            return Err(bad(format!("deployment '{model}': name its projects in projects, not by id in project_ids")));
-        }
-        let project_ids = match m.remove("projects") {
-            None => None,
-            Some(v) => {
-                let wanted: Vec<String> = serde_json::from_value(v).map_err(|e| bad(format!("deployment '{model}': projects: {e}")))?;
-                let mut ids = Vec::new();
-                for name in wanted.iter().map(|n| n.trim()) {
-                    let id = projects.iter().find(|(_, p)| *p == name).map(|(id, _)| *id).ok_or_else(|| {
-                        bad(format!("deployment '{model}' is limited to project '{name}', which is not on this gateway; create it first"))
-                    })?;
-                    ids.push(id);
-                }
-                ids.sort();
-                ids.dedup();
-                Some(ids)
+        entry(skip, &mut dep_changes.skipped, || {
+            let model = m.get("model_name").and_then(Value::as_str).unwrap_or("?").to_string();
+            let file_id = take_id(&mut m, &format!("deployment '{model}'"))?;
+            let Some(Value::String(cred_name)) = m.remove("credential") else {
+                return Err(bad(format!("deployment '{model}': credential (the credential's name) is required")));
+            };
+            let cred = creds
+                .iter()
+                .find(|c| c.name == cred_name)
+                .ok_or_else(|| {
+                    bad(format!("deployment '{model}' uses credential '{cred_name}', which is neither in the file nor on this gateway"))
+                })?
+                .clone();
+            m.insert("credential_id".into(), json!(cred.id));
+            // By name, to this gateway's projects; left out, an existing deployment keeps its own.
+            if m.contains_key("project_ids") {
+                return Err(bad(format!("deployment '{model}': name its projects in projects, not by id in project_ids")));
             }
-        };
-        m.insert("project_ids".into(), json!(project_ids));
-        let mut input: DeploymentInput = serde_json::from_value(Value::Object(m)).map_err(|e| bad(format!("deployment '{model}': {e}")))?;
-        let label = format!("{model} ({} via {})", input.upstream_model.trim(), cred.name);
-        input.tags = normalize_tags(std::mem::take(&mut input.tags)).map_err(|e| bad(format!("deployment {label}: {e}")))?;
-        input.capabilities =
-            normalize_capabilities(std::mem::take(&mut input.capabilities)).map_err(|e| bad(format!("deployment {label}: {e}")))?;
-        let provider = check_deployment(&input).map_err(about(&format!("deployment {label}")))?;
-        let existing = file_id.and_then(|id| deployments.iter().position(|d| d.id == id)).or_else(|| {
-            deployments.iter().position(|d| {
-                d.model_name == input.model_name
-                    && d.credential_id == cred.id
-                    && d.upstream_model == input.upstream_model.trim()
-                    && !claimed.contains(&d.id)
-                    && !file_ids.contains(&d.id)
-            })
-        });
-        let (id, created_at) = match existing {
-            Some(ix) if deployments[ix].mode != input.mode.as_str() => {
-                return Err(bad(format!("deployment {label} is a {} deployment here; its mode cannot change", deployments[ix].mode)));
-            }
-            Some(ix) => (deployments[ix].id, deployments[ix].created_at),
-            None => (file_id.unwrap_or_else(Uuid::now_v7), now),
-        };
-        claim(&mut claimed, id, &format!("deployment {label}"))?;
-        if let Some(ix) = existing {
-            input.project_ids.get_or_insert_with(|| deployments[ix].project_ids.clone());
-        }
-        check_deployment_fits(&input, provider, Some(id), &cred, &deployments, &routers, &aliases)
-            .map_err(about(&format!("deployment {label}")))?;
-        let row = to_row(id, input, created_at);
-        match existing {
-            Some(ix) => {
-                let before = &deployments[ix];
-                if before.credential_id == row.credential_id && deployment_doc(before, "", &projects) == deployment_doc(&row, "", &projects)
-                {
-                    dep_changes.unchanged += 1;
-                } else {
-                    if before.model_name != row.model_name {
-                        left.push((id, before.model_name.clone()));
-                        renames.push((before.model_name.clone(), row.model_name.clone()));
-                        dep_changes.updated.push(format!("{label}, renamed from {}", before.model_name));
-                    } else {
-                        dep_changes.updated.push(label);
+            let project_ids = match m.remove("projects") {
+                None => None,
+                Some(v) => {
+                    let wanted: Vec<String> = serde_json::from_value(v).map_err(|e| bad(format!("deployment '{model}': projects: {e}")))?;
+                    let mut ids = Vec::new();
+                    for name in wanted.iter().map(|n| n.trim()) {
+                        let id = projects.iter().find(|(_, p)| *p == name).map(|(id, _)| *id).ok_or_else(|| {
+                            bad(format!(
+                                "deployment '{model}' is limited to project '{name}', which is not on this gateway; create it first"
+                            ))
+                        })?;
+                        ids.push(id);
                     }
-                    deployments[ix] = row;
+                    ids.sort();
+                    ids.dedup();
+                    Some(ids)
+                }
+            };
+            m.insert("project_ids".into(), json!(project_ids));
+            let mut input: DeploymentInput =
+                serde_json::from_value(Value::Object(m)).map_err(|e| bad(format!("deployment '{model}': {e}")))?;
+            let label = format!("{model} ({} via {})", input.upstream_model.trim(), cred.name);
+            input.tags = normalize_tags(std::mem::take(&mut input.tags)).map_err(|e| bad(format!("deployment {label}: {e}")))?;
+            input.capabilities =
+                normalize_capabilities(std::mem::take(&mut input.capabilities)).map_err(|e| bad(format!("deployment {label}: {e}")))?;
+            let provider = check_deployment(&input).map_err(about(&format!("deployment {label}")))?;
+            let existing = file_id.and_then(|id| deployments.iter().position(|d| d.id == id)).or_else(|| {
+                deployments.iter().position(|d| {
+                    d.model_name == input.model_name
+                        && d.credential_id == cred.id
+                        && d.upstream_model == input.upstream_model.trim()
+                        && !claimed.contains(&d.id)
+                        && !file_ids.contains(&d.id)
+                })
+            });
+            let (id, created_at) = match existing {
+                Some(ix) if deployments[ix].mode != input.mode.as_str() => {
+                    return Err(bad(format!("deployment {label} is a {} deployment here; its mode cannot change", deployments[ix].mode)));
+                }
+                Some(ix) => (deployments[ix].id, deployments[ix].created_at),
+                None => (file_id.unwrap_or_else(Uuid::now_v7), now),
+            };
+            claim(&mut claimed, id, &format!("deployment {label}"))?;
+            if let Some(ix) = existing {
+                input.project_ids.get_or_insert_with(|| deployments[ix].project_ids.clone());
+            }
+            check_deployment_fits(&input, provider, Some(id), &cred, &deployments, &routers, &aliases)
+                .map_err(about(&format!("deployment {label}")))?;
+            let row = to_row(id, input, created_at);
+            match existing {
+                Some(ix) => {
+                    let before = &deployments[ix];
+                    if before.credential_id == row.credential_id
+                        && deployment_doc(before, "", &projects) == deployment_doc(&row, "", &projects)
+                    {
+                        dep_changes.unchanged += 1;
+                    } else {
+                        if before.model_name != row.model_name {
+                            left.push((id, before.model_name.clone()));
+                            renames.push((before.model_name.clone(), row.model_name.clone()));
+                            dep_changes.updated.push(format!("{label}, renamed from {}", before.model_name));
+                        } else {
+                            dep_changes.updated.push(label);
+                        }
+                        deployments[ix] = row;
+                        changed_deps.insert(id);
+                    }
+                }
+                None => {
+                    deployments.push(row);
                     changed_deps.insert(id);
+                    dep_changes.created.push(label);
                 }
             }
-            None => {
-                deployments.push(row);
-                changed_deps.insert(id);
-                dep_changes.created.push(label);
-            }
-        }
+            Ok(())
+        })?;
     }
 
     // Routers and keys here that name a renamed model follow it, before the routers in the file
@@ -695,39 +727,43 @@ pub(super) async fn import(
     let mut router_renames = Vec::new();
     let file_ids = ids_in(&doc.routers);
     for mut m in doc.routers {
-        let name = m.get("model_name").and_then(Value::as_str).unwrap_or("?").trim().to_string();
-        let what = format!("router '{name}'");
-        let file_id = take_id(&mut m, &what)?;
-        let mut input: RouterInput = serde_json::from_value(Value::Object(m)).map_err(|e| bad(format!("{what}: {e}")))?;
-        let existing = file_id
-            .and_then(|id| routers.iter().position(|r| r.id == id))
-            .or_else(|| routers.iter().position(|r| r.model_name == name && !claimed.contains(&r.id) && !file_ids.contains(&r.id)));
-        let (id, created_at) = existing.map_or((file_id.unwrap_or_else(Uuid::now_v7), now), |ix| (routers[ix].id, routers[ix].created_at));
-        claim(&mut claimed, id, &what)?;
-        check_router(&mut input, Some(id), &deployments, &routers, &aliases).map_err(about(&what))?;
-        let row = router_row(id, input, created_at);
-        match existing {
-            Some(ix) => {
-                let before = &routers[ix];
-                if router_doc(before) == router_doc(&row) {
-                    router_changes.unchanged += 1;
-                } else {
-                    if before.model_name != row.model_name {
-                        router_renames.push((before.model_name.clone(), row.model_name.clone()));
-                        router_changes.updated.push(format!("{}, renamed from {}", row.model_name, before.model_name));
+        entry(skip, &mut router_changes.skipped, || {
+            let name = m.get("model_name").and_then(Value::as_str).unwrap_or("?").trim().to_string();
+            let what = format!("router '{name}'");
+            let file_id = take_id(&mut m, &what)?;
+            let mut input: RouterInput = serde_json::from_value(Value::Object(m)).map_err(|e| bad(format!("{what}: {e}")))?;
+            let existing = file_id
+                .and_then(|id| routers.iter().position(|r| r.id == id))
+                .or_else(|| routers.iter().position(|r| r.model_name == name && !claimed.contains(&r.id) && !file_ids.contains(&r.id)));
+            let (id, created_at) =
+                existing.map_or((file_id.unwrap_or_else(Uuid::now_v7), now), |ix| (routers[ix].id, routers[ix].created_at));
+            claim(&mut claimed, id, &what)?;
+            check_router(&mut input, Some(id), &deployments, &routers, &aliases).map_err(about(&what))?;
+            let row = router_row(id, input, created_at);
+            match existing {
+                Some(ix) => {
+                    let before = &routers[ix];
+                    if router_doc(before) == router_doc(&row) {
+                        router_changes.unchanged += 1;
                     } else {
-                        router_changes.updated.push(name);
+                        if before.model_name != row.model_name {
+                            router_renames.push((before.model_name.clone(), row.model_name.clone()));
+                            router_changes.updated.push(format!("{}, renamed from {}", row.model_name, before.model_name));
+                        } else {
+                            router_changes.updated.push(name);
+                        }
+                        routers[ix] = row;
+                        changed_routers.insert(id);
                     }
-                    routers[ix] = row;
+                }
+                None => {
+                    routers.push(row);
                     changed_routers.insert(id);
+                    router_changes.created.push(name);
                 }
             }
-            None => {
-                routers.push(row);
-                changed_routers.insert(id);
-                router_changes.created.push(name);
-            }
-        }
+            Ok(())
+        })?;
     }
     for (old, new) in &router_renames {
         let (r, k) = rename_model(old, new, &deployments, &mut routers, &mut keys);
@@ -751,57 +787,62 @@ pub(super) async fn import(
     let mut alias_renames = Vec::new();
     let file_ids = ids_in(&doc.aliases);
     for mut m in doc.aliases {
-        let name = m.get("model_name").and_then(Value::as_str).unwrap_or("?").trim().to_string();
-        let what = format!("alias '{name}'");
-        let file_id = take_id(&mut m, &what)?;
-        let target = match m.remove("target") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(t)) => Some(t.trim().to_string()),
-            Some(_) => return Err(bad(format!("{what}: target must be a model name"))),
-        };
-        // The target's id where it names a deployment or router, its model name otherwise.
-        let target_id = m.get("target_id").and_then(|v| serde_json::from_value::<Uuid>(v.clone()).ok());
-        if !target_id.is_some_and(|t| target_name(t, &deployments, &routers).is_some()) {
-            let t = target.ok_or_else(|| bad(format!("{what}: target_id is not a deployment or router in the file or on this gateway")))?;
-            let named = || deployments.iter().filter(|d| d.model_name == t);
-            let id = named()
-                .find(|d| d.enabled)
-                .or_else(|| named().next())
-                .map(|d| d.id)
-                .or_else(|| routers.iter().find(|r| r.model_name == t).map(|r| r.id))
-                .ok_or_else(|| bad(format!("{what}: its target '{t}' is neither in the file nor on this gateway")))?;
-            m.insert("target_id".into(), json!(id));
-        }
-        let mut input: AliasInput = serde_json::from_value(Value::Object(m)).map_err(|e| bad(format!("{what}: {e}")))?;
-        let existing = file_id
-            .and_then(|id| aliases.iter().position(|a| a.id == id))
-            .or_else(|| aliases.iter().position(|a| a.model_name == name && !claimed.contains(&a.id) && !file_ids.contains(&a.id)));
-        let (id, created_at) = existing.map_or((file_id.unwrap_or_else(Uuid::now_v7), now), |ix| (aliases[ix].id, aliases[ix].created_at));
-        claim(&mut claimed, id, &what)?;
-        check_alias(&mut input, Some(id), &deployments, &routers, &aliases).map_err(about(&what))?;
-        let row = alias_row(id, input, created_at);
-        match existing {
-            Some(ix) => {
-                let before = &aliases[ix];
-                if alias_doc(before, &deployments, &routers) == alias_doc(&row, &deployments, &routers) {
-                    alias_changes.unchanged += 1;
-                } else {
-                    if before.model_name != row.model_name {
-                        alias_renames.push((before.model_name.clone(), row.model_name.clone()));
-                        alias_changes.updated.push(format!("{}, renamed from {}", row.model_name, before.model_name));
-                    } else if !changed_aliases.contains(&id) {
-                        alias_changes.updated.push(name);
+        entry(skip, &mut alias_changes.skipped, || {
+            let name = m.get("model_name").and_then(Value::as_str).unwrap_or("?").trim().to_string();
+            let what = format!("alias '{name}'");
+            let file_id = take_id(&mut m, &what)?;
+            let target = match m.remove("target") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(t)) => Some(t.trim().to_string()),
+                Some(_) => return Err(bad(format!("{what}: target must be a model name"))),
+            };
+            // The target's id where it names a deployment or router, its model name otherwise.
+            let target_id = m.get("target_id").and_then(|v| serde_json::from_value::<Uuid>(v.clone()).ok());
+            if !target_id.is_some_and(|t| target_name(t, &deployments, &routers).is_some()) {
+                let t =
+                    target.ok_or_else(|| bad(format!("{what}: target_id is not a deployment or router in the file or on this gateway")))?;
+                let named = || deployments.iter().filter(|d| d.model_name == t);
+                let id = named()
+                    .find(|d| d.enabled)
+                    .or_else(|| named().next())
+                    .map(|d| d.id)
+                    .or_else(|| routers.iter().find(|r| r.model_name == t).map(|r| r.id))
+                    .ok_or_else(|| bad(format!("{what}: its target '{t}' is neither in the file nor on this gateway")))?;
+                m.insert("target_id".into(), json!(id));
+            }
+            let mut input: AliasInput = serde_json::from_value(Value::Object(m)).map_err(|e| bad(format!("{what}: {e}")))?;
+            let existing = file_id
+                .and_then(|id| aliases.iter().position(|a| a.id == id))
+                .or_else(|| aliases.iter().position(|a| a.model_name == name && !claimed.contains(&a.id) && !file_ids.contains(&a.id)));
+            let (id, created_at) =
+                existing.map_or((file_id.unwrap_or_else(Uuid::now_v7), now), |ix| (aliases[ix].id, aliases[ix].created_at));
+            claim(&mut claimed, id, &what)?;
+            check_alias(&mut input, Some(id), &deployments, &routers, &aliases).map_err(about(&what))?;
+            let row = alias_row(id, input, created_at);
+            match existing {
+                Some(ix) => {
+                    let before = &aliases[ix];
+                    if alias_doc(before, &deployments, &routers) == alias_doc(&row, &deployments, &routers) {
+                        alias_changes.unchanged += 1;
+                    } else {
+                        if before.model_name != row.model_name {
+                            alias_renames.push((before.model_name.clone(), row.model_name.clone()));
+                            alias_changes.updated.push(format!("{}, renamed from {}", row.model_name, before.model_name));
+                        } else if !changed_aliases.contains(&id) {
+                            alias_changes.updated.push(name);
+                        }
+                        aliases[ix] = row;
+                        changed_aliases.insert(id);
                     }
-                    aliases[ix] = row;
+                }
+                None => {
+                    aliases.push(row);
                     changed_aliases.insert(id);
+                    alias_changes.created.push(name);
                 }
             }
-            None => {
-                aliases.push(row);
-                changed_aliases.insert(id);
-                alias_changes.created.push(name);
-            }
-        }
+            Ok(())
+        })?;
     }
     for (old, new) in &alias_renames {
         let (_, k) = rename_model(old, new, &deployments, &mut routers, &mut keys);
@@ -809,9 +850,9 @@ pub(super) async fn import(
     }
     // MCP servers and A2A agents: by id, then by name, with their projects by name as they will be.
     // Then tool routers, with their servers by name and their decision models as they will be.
-    let server_import = upstreams::import_mcp_servers(&state, doc.mcp_servers, &mut servers, &project_rows, now)?;
-    let agent_import = upstreams::import_a2a_agents(&state, doc.a2a_agents, &mut agents, &project_rows, now)?;
-    let router_import = upstreams::import_tool_routers(doc.tool_routers, &mut tool_routers, &servers, &deployments)?;
+    let server_import = upstreams::import_mcp_servers(&state, doc.mcp_servers, &mut servers, &project_rows, now, skip)?;
+    let agent_import = upstreams::import_a2a_agents(&state, doc.a2a_agents, &mut agents, &project_rows, now, skip)?;
+    let router_import = upstreams::import_tool_routers(doc.tool_routers, &mut tool_routers, &servers, &deployments, skip)?;
     if let Some(s) = servers.iter().find(|s| tool_routers.iter().any(|r| r.name == s.name)) {
         return Err(bad(format!("MCP server '{}': a tool router has that name", s.name)));
     }
@@ -819,7 +860,7 @@ pub(super) async fn import(
     // Keys: by id, then by their secret's hash, with their project and guardrails by name.
     let followed_keys = changed_keys.clone();
     let (mut key_changes, new_keys, matched_keys) =
-        access::import_keys(doc.keys, &mut keys, &project_rows, &guardrails, &mut changed_keys, now)?;
+        access::import_keys(doc.keys, &mut keys, &project_rows, &guardrails, &mut changed_keys, now, skip)?;
     key_changes.updated.extend(
         keys.iter()
             .filter(|k| followed_keys.contains(&k.id) && !matched_keys.contains(&k.id))
@@ -846,34 +887,37 @@ pub(super) async fn import(
     }
     let mut seen = HashSet::new();
     for e in doc.model_metadata {
-        let model = e.model.trim().to_string();
-        let what = format!("metadata of model '{model}'");
-        if !seen.insert(model.clone()) {
-            return Err(bad(format!("{what} is in the file twice")));
-        }
-        if !named(&model) {
-            return Err(bad(format!("{what}: no deployment, router or alias is named '{model}', in the file or on this gateway")));
-        }
-        let new = Value::Object(check_metadata(e.metadata).map_err(about(&what))?);
-        let empty = new.as_object().is_some_and(Map::is_empty);
-        match metadata.get(&model) {
-            Some(old) if *old == new => {
-                meta_changes.unchanged += 1;
-                continue;
+        entry(skip, &mut meta_changes.skipped, || {
+            let model = e.model.trim().to_string();
+            let what = format!("metadata of model '{model}'");
+            if !seen.insert(model.clone()) {
+                return Err(bad(format!("{what} is in the file twice")));
             }
-            None if empty => {
-                meta_changes.unchanged += 1;
-                continue;
+            if !named(&model) {
+                return Err(bad(format!("{what}: no deployment, router or alias is named '{model}', in the file or on this gateway")));
             }
-            Some(_) => meta_changes.updated.push(if empty { format!("{model} (removed)") } else { model.clone() }),
-            None => meta_changes.created.push(model.clone()),
-        }
-        if empty {
-            metadata.remove(&model);
-        } else {
-            metadata.insert(model.clone(), new);
-        }
-        changed_meta.insert(model);
+            let new = Value::Object(check_metadata(e.metadata).map_err(about(&what))?);
+            let empty = new.as_object().is_some_and(Map::is_empty);
+            match metadata.get(&model) {
+                Some(old) if *old == new => {
+                    meta_changes.unchanged += 1;
+                    return Ok(());
+                }
+                None if empty => {
+                    meta_changes.unchanged += 1;
+                    return Ok(());
+                }
+                Some(_) => meta_changes.updated.push(if empty { format!("{model} (removed)") } else { model.clone() }),
+                None => meta_changes.created.push(model.clone()),
+            }
+            if empty {
+                metadata.remove(&model);
+            } else {
+                metadata.insert(model.clone(), new);
+            }
+            changed_meta.insert(model);
+            Ok(())
+        })?;
     }
 
     if !q.dry_run {
@@ -1032,8 +1076,14 @@ mod tests {
 
         db::delete_deployment(&state.db, dep.id).await.unwrap();
         db::delete_credential(&state.db, cred.id).await.unwrap();
-        let run =
-            |doc: Value| import(State(state.clone()), Extension(Actor::master_key()), Query(ImportQuery { dry_run: false }), Json(doc));
+        let run = |doc: Value| {
+            import(
+                State(state.clone()),
+                Extension(Actor::master_key()),
+                Query(ImportQuery { dry_run: false, skip_invalid: false }),
+                Json(doc),
+            )
+        };
         let result = serde_json::to_value(run(doc.clone()).await.unwrap().0).unwrap();
         assert_eq!(result["credentials"]["created"], json!(["openai"]));
         assert_eq!(result["deployments"]["created"].as_array().map(Vec::len), Some(1));
@@ -1046,5 +1096,42 @@ mod tests {
         assert_eq!(again["credentials"]["created"], json!([]));
         assert_eq!(again["deployments"]["created"], json!([]));
         assert_eq!(again["deployments"]["updated"], json!([]));
+    }
+
+    #[sqlx::test]
+    async fn skip_invalid_leaves_out_what_does_not_fit_and_imports_the_rest(pool: sqlx::PgPool) {
+        let state = crate::state::test_state_with_db(pool);
+        let doc = json!({
+            "format": FORMAT, "version": VERSION,
+            "credentials": [{ "name": "openai", "provider": "openai" }],
+            "deployments": [
+                { "model_name": "luna", "provider": "openai", "upstream_model": "gpt", "credential": "openai" },
+                { "model_name": "sol", "provider": "openai", "upstream_model": "gpt", "credential": "openai", "projects": ["Missing"] },
+            ],
+            "aliases": [{ "model_name": "star", "target": "sol" }, { "model_name": "moon", "target": "luna" }],
+        });
+        let run = |skip_invalid: bool| {
+            import(
+                State(state.clone()),
+                Extension(Actor::master_key()),
+                Query(ImportQuery { dry_run: false, skip_invalid }),
+                Json(doc.clone()),
+            )
+        };
+
+        // Without it, the deployment fails the import, and nothing is written.
+        let e = run(false).await.err().expect("a deployment limited to a missing project fails the import");
+        assert!(e.1.contains("project 'Missing'"), "{}", e.1);
+        assert!(db::list_deployments(&state.db).await.unwrap().is_empty());
+
+        // With it, that deployment and the alias naming it are left out, each with why.
+        let result = serde_json::to_value(run(true).await.unwrap().0).unwrap();
+        assert_eq!(result["deployments"]["created"].as_array().map(Vec::len), Some(1));
+        assert_eq!(result["deployments"]["skipped"].as_array().map(Vec::len), Some(1));
+        assert!(result["deployments"]["skipped"][0].as_str().unwrap().contains("project 'Missing'"));
+        assert_eq!(result["aliases"]["created"], json!(["moon"]));
+        assert!(result["aliases"]["skipped"][0].as_str().unwrap().contains("alias 'star'"));
+        let deps = db::list_deployments(&state.db).await.unwrap();
+        assert_eq!(deps.iter().map(|d| d.model_name.as_str()).collect::<Vec<_>>(), ["luna"]);
     }
 }
