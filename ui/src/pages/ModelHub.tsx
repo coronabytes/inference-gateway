@@ -255,9 +255,11 @@ export const displayName = (m: ModelInfo) => m.metadata.display_name?.trim() || 
 
 /** Vendors offered in the editor; others can be typed. */
 const VENDORS = [
+  "Aleph Alpha",
   "Alibaba",
   "Amazon",
   "Anthropic",
+  "BAAI",
   "Cohere",
   "DeepSeek",
   "Google",
@@ -1120,10 +1122,12 @@ export function MetadataForm({
     setBusy(true);
     try {
       const { display_name: _n, vendor: _v, description: _d, ...rest } = model.metadata;
+      // A vendor typed in Other counts without Enter too.
+      const chosen = otherVendor.trim() || vendor.trim();
       const metadata: ModelMetadata = {
         ...rest,
         ...(name.trim() && { display_name: name.trim() }),
-        ...(vendor.trim() && { vendor: vendor.trim() }),
+        ...(chosen && { vendor: chosen }),
         ...(description.trim() && { description: description.trim() }),
       };
       await api("/model-metadata", { method: "PUT", json: { model: model.name, metadata } });
@@ -1182,7 +1186,7 @@ export function MetadataForm({
                     setOtherVendor("");
                   }
                 }}
-                placeholder="type a vendor, then Enter"
+                placeholder="type any vendor"
               />
             </div>
           }

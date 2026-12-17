@@ -97,6 +97,8 @@ const VENDOR_HINTS: &[(&str, &[Hint])] = {
         ("Amazon", &[Has("titan"), Has("amazon.nova"), Starts("nova-")]),
         ("Microsoft", &[Has("microsoft"), Starts("phi-"), Has("decision-1")]),
         ("xAI", &[Has("grok"), Has("x-ai"), Has("xai")]),
+        ("Aleph Alpha", &[Has("aleph"), Starts("luminous-"), Starts("pharia")]),
+        ("BAAI", &[Has("baai"), Starts("bge-")]),
         ("TypeSafe", &[Starts("jev")]),
     ]
 };
@@ -806,6 +808,10 @@ pub(super) fn check_metadata(mut m: Map<String, Value>) -> R<Map<String, Value>>
                 if s.chars().count() > max {
                     return Err(AdminError::bad_request(format!("{field} must be up to {max} characters")));
                 }
+                // The hub's vendor filter takes vendors separated by commas, and `-` for none.
+                if field == "vendor" && (s.contains(',') || s == "-") {
+                    return Err(AdminError::bad_request("vendor cannot contain a comma or be -"));
+                }
                 if s.is_empty() {
                     m.remove(field);
                 } else {
@@ -927,6 +933,9 @@ mod tests {
             .unwrap();
         assert_eq!(Value::Object(out), json!({ "display_name": "Opus", "vendor": "Anthropic", "family": "claude" }));
         assert!(check_metadata(m(json!({ "vendor": ["Anthropic"] }))).is_err());
+        assert_eq!(check_metadata(m(json!({ "vendor": "Acme Labs" }))).unwrap()["vendor"], "Acme Labs", "any vendor can be named");
+        assert!(check_metadata(m(json!({ "vendor": "Acme, Inc." }))).is_err(), "a comma would split it in the filter");
+        assert!(check_metadata(m(json!({ "vendor": " - " }))).is_err(), "- is the filter's models without a vendor");
         assert!(check_metadata(m(json!({ "display_name": 3 }))).is_err());
         assert!(check_metadata(m(json!({ "display_name": "x".repeat(101) }))).is_err());
         assert!(check_metadata(m(json!({ "notes": "x".repeat(MAX_METADATA_BYTES) }))).is_err());
@@ -978,6 +987,10 @@ mod tests {
         assert_eq!(suggest_vendor("auto-gpt gpt-6-luna"), Some("OpenAI"));
         assert_eq!(suggest_vendor("o3-mini"), Some("OpenAI"));
         assert_eq!(suggest_vendor("foo3-mini"), None, "o3 is a whole word");
+        assert_eq!(suggest_vendor("bge-m3 baai/bge-m3"), Some("BAAI"));
+        assert_eq!(suggest_vendor("embeddings bge-reranker-v2-m3"), Some("BAAI"));
+        assert_eq!(suggest_vendor("pharia-1-llm-7b-control"), Some("Aleph Alpha"));
+        assert_eq!(suggest_vendor("luminous-supreme"), Some("Aleph Alpha"));
         assert_eq!(suggest_vendor("meta-llama-4"), Some("Meta"));
         assert_eq!(suggest_vendor("metadata-tool"), None, "meta is a whole word");
         assert_eq!(suggest_vendor("amazon.nova-pro-v1:0"), Some("Amazon"));

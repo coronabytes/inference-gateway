@@ -3,9 +3,11 @@
  * assets/vendors/LICENSE), trimmed of their size and title. They are drawn inline, so the
  * single-colour ones take the text colour of either theme.
  */
+import alephalpha from "../assets/vendors/alephalpha.svg" with { type: "text" };
 import alibaba from "../assets/vendors/alibaba.svg" with { type: "text" };
 import amazon from "../assets/vendors/amazon.svg" with { type: "text" };
 import anthropic from "../assets/vendors/anthropic.svg" with { type: "text" };
+import baai from "../assets/vendors/baai.svg" with { type: "text" };
 import cohere from "../assets/vendors/cohere.svg" with { type: "text" };
 import deepseek from "../assets/vendors/deepseek.svg" with { type: "text" };
 import google from "../assets/vendors/google.svg" with { type: "text" };
@@ -19,9 +21,11 @@ import zhipu from "../assets/vendors/zhipu.svg" with { type: "text" };
 
 /** The logo of each vendor the hub suggests. */
 const LOGO: Record<string, string> = {
+  "Aleph Alpha": alephalpha,
   Alibaba: alibaba,
   Amazon: amazon,
   Anthropic: anthropic,
+  BAAI: baai,
   Cohere: cohere,
   DeepSeek: deepseek,
   Google: google,
