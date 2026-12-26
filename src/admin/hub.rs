@@ -288,7 +288,7 @@ async fn stats(state: &AppState, models: &[String], key_id: Option<Uuid>, projec
             s.p50_latency_ms = sp.p50_latency_ms;
             // Streamed answers measure generation alone; without any, the whole latency.
             let (tokens, ms) = if sp.stream_ms > 0 { (sp.stream_tokens, sp.stream_ms) } else { (sp.whole_tokens, sp.whole_ms) };
-            s.tokens_per_second = (tokens > 0 && ms > 0).then(|| tokens as f64 * 1000.0 / ms as f64);
+            s.tokens_per_second = (tokens > 0 && ms > 0).then_some(tokens as f64 * 1000.0 / ms as f64);
         }
     }
     Ok(out)

@@ -26,7 +26,7 @@ The `model` in a request is the model name you chose in the gateway, not the pro
 | `POST /v1/decisions`, `POST /v1/systemone` | Decision models |
 | `GET /v1/models` | The models this key may use |
 
-When client and provider speak the same protocol, requests pass through untouched, so provider-specific features keep working. Otherwise the gateway translates text, images, tools, reasoning, prompt caching, structured output, web search and usage between them.
+When client and provider speak the same protocol, requests pass through untouched, so provider-specific features keep working. Mistral's Chat Completions are the exception: its `thinking` content parts, which OpenAI clients refuse, are returned as `reasoning_content`, and sent back to it as `thinking` parts when the conversation goes on. Otherwise the gateway translates text, images, tools, reasoning, prompt caching, structured output, web search and usage between them.
 
 Web search is each API's own: the `web_search` tool (Responses), `web_search_options` (Chat Completions, also Google Search grounding for Gemini) and the `web_search_*` server tool (Messages). The gateway sends whichever the deployment's provider takes; Bedrock has none and refuses it. The answer comes back as text, with its citations only when client and provider speak the same protocol. For keys with [prompt logging](security.md#prompt-logging) on, the searches, results and citations are logged either way. Each search the model runs is billed at the deployment's price per 1,000 web searches. A key or a project can forbid web search; a project that forbids it forbids it for all its keys. A request that asks for it then is refused with 403, and `GET /v1/models` reports `server_tools.web_search` as unsupported for that key.
 
@@ -62,6 +62,19 @@ curl https://gateway.example.com/v1/chat/completions -H "authorization: Bearer $
 - On **Metrics**, **Models → Usage** and **Logs → Request log**, the **Labels** filter shows only requests with all of the given labels. In the admin API, `GET /admin/api/logs`, `GET /admin/api/metrics`, `GET /admin/api/metrics/billing` and `GET /admin/api/metrics/labels` take `labels=tenant=acme,feature=search`.
 - **Models → Usage** totals token usage and cost per label value: pick up to three label keys under **Group by** for a row per combination of their values, with requests that lack a label under *No label*. Click a row for its usage per model. In the admin API: `GET /admin/api/metrics/labels?by=tenant,feature`, and for one row per model, `&values=["acme",null]` (a value per key, null for no label).
 - **Models → Usage → Export** downloads the table (**Usage by label (.xlsx)**), or one sheet of token usage and cost per project, key and model for the page's time range and filters, labels included (**Billing (.xlsx)**, `GET /admin/api/metrics/billing`). The per-model dialog exports its own table too.
+
+## Choosing the deployment
+
+To test or compare one deployment of a model, name it by its id in the `x-gateway-deployment` header. It works on Chat Completions, Responses and Messages:
+
+```bash
+curl https://gateway.example.com/v1/chat/completions -H "authorization: Bearer $KEY" \
+  -H 'x-gateway-deployment: 0192f0c4-7a10-7c3e-9b52-3f1d2a6c8e47' -d '…'
+```
+
+- Only that deployment is tried: weight, priority and sticky routing are ignored, and there is no failover, so its own error comes back.
+- It must be an enabled deployment of the requested model that the key may use; anything else is refused with `400`, as is the header on an [auto router](auto-routers.md).
+- Every response says which deployment answered, in the same header. The **Playground** has a **Deployment** picker for models with more than one, and shows which one answered.
 
 ## Guardrails per request
 
@@ -129,6 +142,7 @@ Decision models answer questions about an input with calibrated probabilities in
 | Header | Meaning |
 |---|---|
 | `x-gateway-route-name`, `x-gateway-routed-model`, `x-gateway-route` | Which route and model an [auto router](auto-routers.md) chose, and how. |
+| `x-gateway-deployment` | The id of the deployment that answered (Chat Completions, Responses and Messages). |
 | `x-gateway-guardrail` | What [guardrails](guardrails.md) did: `passed`, `flagged`, `masked`. |
 | `x-gateway-guardrail-prompt` | With `masked`: the prompt's last text as the model got it, base64. |
 

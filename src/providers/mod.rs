@@ -2,6 +2,7 @@
 
 pub mod anthropic;
 pub mod bedrock;
+pub mod mistral;
 pub mod openai_chat;
 pub mod openai_responses;
 
@@ -464,6 +465,9 @@ pub fn prepare_body(d: &Deployment, op: Op, body: &mut Value) {
                 // Mistral reports usage on the last chunk without being asked.
                 obj.remove("stream_options");
                 obj.remove("user");
+                if let Some(Value::Array(messages)) = obj.get_mut("messages") {
+                    mistral::request_messages(&d.upstream_model, messages);
+                }
                 return;
             }
             // Vertex names Gemini models by publisher.

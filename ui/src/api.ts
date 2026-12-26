@@ -169,6 +169,9 @@ export type Guardrail = S["GuardrailView"];
 /** A guardrail in `GET /guardrails`: with the projects and keys whose every request it screens, by name. */
 export type GuardrailListItem = S["GuardrailListItem"];
 
+/** The header in which a request names the deployment that must serve it; responses name the one that did. */
+export const DEPLOYMENT_HEADER = "x-gateway-deployment";
+
 /** The header in which a request asks for guardrails by name, on top of those enforced on its key. */
 export const GUARDRAILS_HEADER = "x-gateway-guardrails";
 

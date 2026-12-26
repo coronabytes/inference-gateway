@@ -1,6 +1,15 @@
 import { Fragment, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { oneOf, useSessionState } from "../sessionState";
-import { adminFetch, api, GUARDRAILS_HEADER, type Mode, type NamedItem, type PlaygroundOptions, type ReasoningEffort } from "../api";
+import {
+  adminFetch,
+  api,
+  DEPLOYMENT_HEADER,
+  GUARDRAILS_HEADER,
+  type Mode,
+  type NamedItem,
+  type PlaygroundOptions,
+  type ReasoningEffort,
+} from "../api";
 import { isSilent, microphoneError, SILENT_RECORDING, speak, transcribe, useLiveTranscription, usePlayer, useRecorder } from "../audio";
 import {
   Banner,
@@ -10,6 +19,7 @@ import {
   MenuButton,
   MessageInput,
   MultiSelect,
+  Select,
   SplitButton,
   TextArea,
 } from "../components/controls";
@@ -20,6 +30,7 @@ import { AttachIcon, EffortIcon, ErrorBanner, GearIcon, GlobeIcon, MicIcon, Plug
 import { EFFORTS } from "../efforts";
 import { bytes, compact, ms } from "../format";
 import { labelHeaders, type Labels } from "../labels";
+import { PROVIDER_LABEL } from "../providers";
 import { sse } from "../sse";
 import { KeySignIns, takeSignInResult } from "./KeySignIns";
 import { MODES } from "./DeploymentForm";
@@ -142,6 +153,8 @@ interface Msg extends Turn {
     /** What tool routers picked: `x-gateway-tool-routes` and `x-gateway-tool-route`. */
     toolRoutes?: string;
     toolRoute?: string;
+    /** The deployment that answered, for a model with more than one. */
+    deployment?: string;
   };
 }
 
@@ -268,6 +281,7 @@ const Bubble = memo(function Bubble({
           {m.meta.mcpUnseen && " · MCP calls are in the request log (Chat Completions has no place for them)"}
           {m.meta.routedTo &&
             ` · routed to ${m.meta.routedTo}${m.meta.routeName ? ` via ${m.meta.routeName}` : ""}${m.meta.route?.startsWith("decision:") ? ` (confidence ${Math.round(Number(m.meta.route.slice(9)) * 100)}%)` : m.meta.route ? ` (${m.meta.route})` : ""}`}
+          {m.meta.deployment && ` · answered by ${m.meta.deployment}`}
           {m.meta.chained && " · continued via previous_response_id"}
           {m.meta.guardrail && ` · guardrails: ${m.meta.guardrail}`}
         </div>
@@ -316,6 +330,8 @@ export function Playground() {
   const [effort, setEffort] = useSessionState<ReasoningEffort | "">("playground.effort", "");
   /** The efforts each chat model takes (aliases by their target's); routers are not listed. */
   const [modelEfforts, setModelEfforts] = useState<Record<string, ReasoningEffort[]>>({});
+  /** The deployment that must serve chat requests, by id; "" leaves it to the gateway. */
+  const [deployment, setDeployment] = useSessionState("playground.deployment", "");
   const [system, setSystem] = useSessionState("playground.system", "");
   const [webSearch, setWebSearch] = useSessionState("playground.webSearch", false);
   /** Gateway MCP servers whose tools the model gets. */
@@ -416,10 +432,18 @@ export function Playground() {
   // Applied to every request of the chosen key, whatever the picker says: the key's and its project's.
   const enforced = guardrails.filter((g) => g.enforced).map((g) => g.name);
   const asked = pickedGuardrails.filter((n) => !enforced.includes(n) && guardrails.some((g) => g.name === n));
-  const guardrailHeaders: Record<string, string> = asked.length ? { [GUARDRAILS_HEADER]: asked.join(",") } : {};
   // Sorted by name; the A2A agents after the models.
   const models = useMemo(() => [...options.models.map((m) => m.name), ...options.a2a_agents.map((a) => AGENT + a.name)], [options]);
   const chosen = options.models.find((m) => m.name === model);
+  const deployments = (chosen?.deployments ?? []).map((d) => ({
+    value: d.id,
+    label: `${PROVIDER_LABEL[d.provider]}: ${d.upstream_model}`,
+  }));
+  const forced = deployments.some((d) => d.value === deployment) ? deployment : "";
+  const extraHeaders: Record<string, string> = {
+    ...(asked.length && { [GUARDRAILS_HEADER]: asked.join(",") }),
+    ...(forced && { [DEPLOYMENT_HEADER]: forced }),
+  };
   // The speech to text and text to speech models for dictating and reading aloud: the audio
   // settings', else the key's first. Dictation streams to a realtime model so words appear as they
   // are said; with any other it records, then sends the recording.
@@ -478,15 +502,15 @@ export function Playground() {
     }
   }, [models, model]);
 
-  // A server-side conversation belongs to one key and API; start fresh when they change. Not while
+  // A server-side conversation belongs to one key, API and deployment; start fresh when they change. Not while
   // a reload picks the key and model of the stored conversation again.
-  const chainedWith = useRef(`${savedKey} ${apiId} ${savedModel}`);
+  const chainedWith = useRef(`${savedKey} ${apiId} ${savedModel} ${deployment}`);
   useEffect(() => {
     if (!keyId || !model) return;
-    const now = `${keyId} ${apiId} ${model}`;
+    const now = `${keyId} ${apiId} ${model} ${deployment}`;
     if (now !== chainedWith.current) setPreviousId(null);
     chainedWith.current = now;
-  }, [keyId, apiId, model]);
+  }, [keyId, apiId, model, deployment]);
 
   useEffect(() => {
     scroller.current?.scrollTo({ top: scroller.current.scrollHeight });
@@ -521,7 +545,7 @@ export function Playground() {
     setInput("");
     setFiles([]);
     setFileError(null);
-    setLastSent({ path: APIS.find((a) => a.id === apiId)!.path, body, labels, headers: guardrailHeaders, stream: true });
+    setLastSent({ path: APIS.find((a) => a.id === apiId)!.path, body, labels, headers: extraHeaders, stream: true });
     setBusy(true);
     const controller = new AbortController();
     abort.current = controller;
@@ -534,6 +558,7 @@ export function Playground() {
     let guardrail: string | undefined;
     let toolRoutes: string | undefined;
     let toolRoute: string | undefined;
+    let answeredBy: string | undefined;
     // Events can arrive many times a frame: the reply so far is shown once per animation frame, and
     // what is still waiting when the stream ends or fails is shown before the final update.
     let frame = 0;
@@ -549,7 +574,7 @@ export function Playground() {
     try {
       const res = await adminFetch(`/playground/${apiId}?key_id=${encodeURIComponent(keyId)}`, body, controller.signal, {
         ...labelHeaders(labels),
-        ...guardrailHeaders,
+        ...extraHeaders,
       });
       guardrail = res.headers.get("x-gateway-guardrail") ?? undefined;
       // The user's turn is the one before the pending reply.
@@ -561,6 +586,7 @@ export function Playground() {
       route = res.headers.get("x-gateway-route") ?? undefined;
       toolRoutes = res.headers.get("x-gateway-tool-routes") ?? undefined;
       toolRoute = res.headers.get("x-gateway-tool-route") ?? undefined;
+      answeredBy = deployments.find((d) => d.value === res.headers.get(DEPLOYMENT_HEADER))?.label;
       if (!res.ok) {
         const data = await res.json().catch(() => ({}));
         throw new Error(data?.error?.message ?? data?.error ?? `request failed (${res.status})`);
@@ -600,6 +626,7 @@ export function Playground() {
           mcpUnseen: apiId === "chat" && mcp.length > 0,
           toolRoutes,
           toolRoute,
+          deployment: answeredBy,
         },
       });
     } catch (e) {
@@ -708,9 +735,7 @@ export function Playground() {
   /** What Send would send, or the last request while nothing is typed. */
   const curlRequest = (): CurlRequest | null => {
     const next = nextRequest();
-    return next
-      ? { path: APIS.find((a) => a.id === apiId)!.path, body: next.body, labels, headers: guardrailHeaders, stream: true }
-      : lastSent;
+    return next ? { path: APIS.find((a) => a.id === apiId)!.path, body: next.body, labels, headers: extraHeaders, stream: true } : lastSent;
   };
 
   if (keys && keys.length === 0) {
@@ -755,6 +780,15 @@ export function Playground() {
             })),
           ]}
         />
+        {deployments.length > 0 && (
+          <Select
+            caption="Deployment"
+            hint={`Only this deployment serves the requests, without failover, so its own errors show. Sent in the ${DEPLOYMENT_HEADER} header.`}
+            value={forced}
+            onChange={setDeployment}
+            options={[{ value: "", label: "Any" }, ...deployments]}
+          />
+        )}
         {mode === "chat" && (
           <SearchSelect
             label="API"

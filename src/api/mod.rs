@@ -152,7 +152,10 @@ pub fn sse_event(event: &str, data: &Value) -> Bytes {
         (status = 429, description = "A rate limit or the key's budget; see `Retry-After`.", body = crate::error::AnthropicError),
         (status = 502, description = "The provider failed.", body = crate::error::AnthropicError),
     ),
-    params(("x-gateway-labels" = Option<String>, Header, description = crate::openapi::LABELS_HEADER)),
+    params(
+        ("x-gateway-labels" = Option<String>, Header, description = crate::openapi::LABELS_HEADER),
+        ("x-gateway-deployment" = Option<String>, Header, description = crate::openapi::DEPLOYMENT_HEADER),
+    ),
     security(("virtual_key_header" = []), ("virtual_key" = [])))]
 pub async fn messages(
     State(state): State<AppState>,
@@ -178,7 +181,10 @@ pub async fn messages(
         (status = 429, description = "A rate limit or the key's budget; see `Retry-After`.", body = crate::error::OpenAiError),
         (status = 502, description = "The provider failed.", body = crate::error::OpenAiError),
     ),
-    params(("x-gateway-labels" = Option<String>, Header, description = crate::openapi::LABELS_HEADER)),
+    params(
+        ("x-gateway-labels" = Option<String>, Header, description = crate::openapi::LABELS_HEADER),
+        ("x-gateway-deployment" = Option<String>, Header, description = crate::openapi::DEPLOYMENT_HEADER),
+    ),
     security(("virtual_key" = []), ("virtual_key_header" = [])))]
 pub async fn responses(
     State(state): State<AppState>,
@@ -203,7 +209,10 @@ pub async fn responses(
         (status = 429, description = "A rate limit or the key's budget; see `Retry-After`.", body = crate::error::OpenAiError),
         (status = 502, description = "The provider failed.", body = crate::error::OpenAiError),
     ),
-    params(("x-gateway-labels" = Option<String>, Header, description = crate::openapi::LABELS_HEADER)),
+    params(
+        ("x-gateway-labels" = Option<String>, Header, description = crate::openapi::LABELS_HEADER),
+        ("x-gateway-deployment" = Option<String>, Header, description = crate::openapi::DEPLOYMENT_HEADER),
+    ),
     security(("virtual_key" = []), ("virtual_key_header" = [])))]
 pub async fn chat_completions(
     State(state): State<AppState>,
@@ -276,6 +285,9 @@ async fn run(
         r => r.cloned(),
     };
     match router {
+        Some(_) if headers.contains_key(DEPLOYMENT_HEADER) => Err(GatewayError::invalid(format!(
+            "'{model}' is an auto router, which picks the model itself; {DEPLOYMENT_HEADER} needs a model's own name"
+        ))),
         Some(router) => {
             if !key.allows_model(model) || !key.allows_router(&router) {
                 return Err(GatewayError::forbidden(format!("this key is not allowed to use model '{model}'")));
@@ -284,6 +296,26 @@ async fn run(
         }
         None => run_model(state, key, labels, headers, raw, &body, inbound, None, &guards).await,
     }
+}
+
+/// The header in which a request names the deployment that must serve it, by id. Responses carry
+/// the one that did.
+pub const DEPLOYMENT_HEADER: &str = "x-gateway-deployment";
+
+/// The deployment the request asks for, if any: the only one tried, whatever its weight, priority
+/// or health. `candidates` are those the key may use, so the header opens no others.
+fn forced_deployment(headers: &HeaderMap, candidates: &mut Vec<Arc<Deployment>>, model: &str) -> Result<Option<Uuid>, GatewayError> {
+    let Some(v) = headers.get(DEPLOYMENT_HEADER) else { return Ok(None) };
+    let id = v
+        .to_str()
+        .ok()
+        .and_then(|s| Uuid::parse_str(s.trim()).ok())
+        .ok_or_else(|| GatewayError::invalid(format!("{DEPLOYMENT_HEADER} must be a deployment's id")))?;
+    candidates.retain(|d| d.id == id);
+    if candidates.is_empty() {
+        return Err(GatewayError::invalid(format!("'{model}' has no deployment {id} that this key may use")));
+    }
+    Ok(Some(id))
 }
 
 /// What the guardrails did to the prompt: `x-gateway-guardrail` (passed, flagged, masked), and when
@@ -324,6 +356,7 @@ pub(crate) async fn run_model(
         return Err(GatewayError::forbidden(format!("this key is not allowed to use model '{model}'")));
     }
     let mut candidates = usable_deployments(state, &key, &model, Mode::Chat)?;
+    let forced = forced_deployment(headers, &mut candidates, &model)?;
 
     let mut tracker = match &parent {
         Some(p) => Tracker::child(state, p, true, &model, inbound.name(), stream),
@@ -415,6 +448,14 @@ pub(crate) async fn run_model(
         // OpenAI account) knows the id, so there is nowhere else to fail over to.
         Some(Previous::Upstream(pin)) => {
             candidates.retain(|d| d.id == pin.deployment_id && inbound.is_native(d));
+            if let Some(id) = forced.filter(|id| *id != pin.deployment_id) {
+                let e = GatewayError::invalid(format!(
+                    "the previous response is stored by another deployment than {id}, which {DEPLOYMENT_HEADER} asks for; \
+                     leave the header out or start a new conversation"
+                ));
+                tracker.fail(&e);
+                return Err(e);
+            }
             if candidates.is_empty() {
                 let e = GatewayError::invalid(format!(
                     "the previous response is stored by a deployment that no longer serves '{model}' over the \
@@ -584,6 +625,7 @@ pub(crate) async fn run_model(
         Outcome::PassStream(bytes) => sse_response(Body::from_stream(sniff_stream(bytes, inbound, tracker, pin_sink))),
     };
     resp.headers_mut().insert("x-request-id", request_id);
+    resp.headers_mut().insert(DEPLOYMENT_HEADER, HeaderValue::from_str(&served_by.id.to_string()).expect("uuid header"));
     guardrail_header(&mut resp, guarded.as_ref());
     if !routed.is_empty() {
         for (name, value) in mcp::tools::Routed::headers(&routed) {
@@ -999,10 +1041,15 @@ async fn passthrough(
         }
     }
     let resp = providers::post(state, d, &url, headers, providers::json_bytes(&body)).await?;
+    let mistral = inbound == Inbound::Chat && d.provider == ProviderKind::Mistral;
     if stream {
-        return Ok(Outcome::PassStream(providers::body_stream(resp)));
+        let body = providers::body_stream(resp);
+        return Ok(Outcome::PassStream(if mistral { providers::mistral::stream(body) } else { body }));
     }
-    let bytes = resp.bytes().await.map_err(|e| GatewayError::from_reqwest(&e))?;
+    let mut bytes = resp.bytes().await.map_err(|e| GatewayError::from_reqwest(&e))?;
+    if mistral {
+        bytes = providers::mistral::response(bytes);
+    }
     let usage = serde_json::from_slice::<Value>(&bytes).ok().map(|v| passthrough_usage(inbound, &v)).unwrap_or_default();
     Ok(Outcome::PassFull(bytes, usage))
 }
@@ -1615,6 +1662,30 @@ mod tests {
                 assert_eq!(prompt_logged(&snap, settings, &key(p, true)), opted_in, "{policy:?}, key opted in");
                 assert_eq!(prompt_logged(&snap, settings, &key(p, false)), opted_out, "{policy:?}, key not opted in");
             }
+        }
+    }
+
+    #[test]
+    fn a_request_can_force_one_of_its_usable_deployments() {
+        let deployment = |n: u128| {
+            let mut d = providers::tests::deployment(ProviderKind::Openai, ApiStyle::Chat, "m");
+            d.id = Uuid::from_u128(n);
+            Arc::new(d)
+        };
+        let force = |value: Option<&str>| {
+            let mut headers = HeaderMap::new();
+            if let Some(v) = value {
+                headers.insert(DEPLOYMENT_HEADER, HeaderValue::from_str(v).unwrap());
+            }
+            let mut candidates = vec![deployment(1), deployment(2)];
+            forced_deployment(&headers, &mut candidates, "m").map(|id| (id, candidates.iter().map(|d| d.id.as_u128()).collect::<Vec<_>>()))
+        };
+        assert_eq!(force(None).unwrap(), (None, vec![1, 2]));
+        let two = Uuid::from_u128(2);
+        assert_eq!(force(Some(&two.to_string())).unwrap(), (Some(two), vec![2]));
+        // Not an id, and one the model or the key does not have.
+        for bad in ["hetzner".to_string(), Uuid::from_u128(3).to_string()] {
+            assert_eq!(force(Some(&bad)).unwrap_err().status, StatusCode::BAD_REQUEST);
         }
     }
 

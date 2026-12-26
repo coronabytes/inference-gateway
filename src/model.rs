@@ -639,219 +639,6 @@ impl Pricing {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::ir::Usage;
-
-    #[test]
-    fn routes_read_both_shapes() {
-        let pool: Route = serde_json::from_value(serde_json::json!({
-            "name": "Complex", "description": "hard ones",
-            "models": [{ "model": "luna" }, { "model": "sonnet", "reasoning_effort": "high" }]
-        }))
-        .unwrap();
-        assert_eq!(pool.models[1].reasoning_effort, Some(ReasoningEffort::High));
-        // As stored and exported before routes had several models.
-        let single: Route = serde_json::from_value(serde_json::json!({ "model": "luna", "description": "d" })).unwrap();
-        assert_eq!((single.name.as_str(), single.model_names().collect::<Vec<_>>()), ("luna", vec!["luna"]));
-        // Written back in the new shape, without an unset effort.
-        assert_eq!(
-            serde_json::to_value(&single).unwrap(),
-            serde_json::json!({ "name": "luna", "description": "d", "models": [{ "model": "luna" }] })
-        );
-        assert!(serde_json::from_value::<Route>(serde_json::json!({ "name": "x", "description": "d", "models": [], "extra": 1 })).is_err());
-    }
-
-    #[test]
-    fn modes_pick_their_protocol() {
-        assert_eq!(Mode::Decision.style(ProviderKind::Typesafe, None), Ok(ApiStyle::Systemone));
-        assert_eq!(Mode::Decision.style(ProviderKind::Azure, None), Ok(ApiStyle::Systemone));
-        assert_eq!(Mode::Embedding.style(ProviderKind::Openai, None), Ok(ApiStyle::Embeddings));
-        assert_eq!(Mode::Chat.style(ProviderKind::Azure, None), Ok(ApiStyle::Chat));
-        assert!(Mode::Chat.style(ProviderKind::Typesafe, None).is_err());
-        assert_eq!(Mode::Embedding.style(ProviderKind::Bedrock, None), Ok(ApiStyle::Embeddings));
-        assert!(Mode::Embedding.style(ProviderKind::Anthropic, None).is_err());
-        assert!(Mode::Decision.style(ProviderKind::Openai, None).is_err());
-        assert!(Mode::Chat.style(ProviderKind::Openai, Some(ApiStyle::Embeddings)).is_err());
-        assert_eq!(Mode::Chat.style(ProviderKind::Vertex, Some(ApiStyle::Anthropic)), Ok(ApiStyle::Anthropic));
-        assert_eq!(Mode::Embedding.style(ProviderKind::Mistral, None), Ok(ApiStyle::Embeddings));
-        assert!(Mode::Chat.style(ProviderKind::Gemini, Some(ApiStyle::Responses)).is_err());
-        assert!(Mode::Decision.style(ProviderKind::Vertex, None).is_err());
-    }
-
-    #[test]
-    fn deployment_config_checks() {
-        let with = |svc: Option<&str>, header: Option<&str>| DeploymentConfig {
-            aws_service: svc.map(str::to_string),
-            headers: header.map(|h| BTreeMap::from([(h.to_string(), "v".to_string())])).unwrap_or_default(),
-            ..Default::default()
-        };
-        for ok in [None, Some("bedrock"), Some("bedrock-mantle"), Some("bedrock-agent-runtime")] {
-            assert!(with(ok, None).check().is_ok(), "{ok:?}");
-        }
-        for bad in ["sts", "s3", "iam", "bedrock-", "bedrockx", "bedrock-Mantle", "bedrock--x"] {
-            assert!(with(Some(bad), None).check().is_err(), "{bad}");
-        }
-        for ok in ["x-custom", "OpenAI-Organization", "x-ms-useragent", "anthropic-beta", "x-goog-user-project"] {
-            assert!(with(None, Some(ok)).check().is_ok(), "{ok}");
-        }
-        for bad in ["Host", "content-length", "Transfer-Encoding", "x-amz-security-token", "proxy-authorization"] {
-            assert!(with(None, Some(bad)).check().is_err(), "{bad}");
-            assert!(with(None, Some(bad)).check_stored().is_err(), "{bad}");
-        }
-        // Credentials are refused on save, but configs saved before keep loading.
-        for secret in ["Authorization", "x-api-key", "api-key", "Ocp-Apim-Subscription-Key", "X-Auth-Token", "Cookie", "x-client-secret"] {
-            let c = with(None, Some(secret));
-            assert!(c.check().is_err(), "{secret}");
-            assert!(c.check_stored().is_ok(), "{secret}");
-            assert_eq!(c.credential_headers().collect::<Vec<_>>(), [secret]);
-            assert_eq!(c.redacted().headers[secret], REDACTED);
-        }
-        assert_eq!(with(None, Some("x-custom")).redacted().headers["x-custom"], "v");
-    }
-
-    #[test]
-    fn tags_normalize() {
-        let t = normalize_tags(vec![" Azure ".into(), "cheap".into(), "azure".into(), "".into()]).unwrap();
-        assert_eq!(t, ["azure", "cheap"]);
-        assert!(normalize_tags(vec!["two words".into()]).is_err());
-        assert!(normalize_tags((0..21).map(|i| format!("t{i}")).collect()).is_err());
-        assert_eq!(normalize_capabilities(vec![" EU-Hosted ".into(), "coding".into()]).unwrap(), ["coding", "eu-hosted"]);
-        let err = normalize_capabilities(vec!["long context".into()]).unwrap_err();
-        assert!(err.starts_with("capability 'long context'"), "{err}");
-    }
-
-    #[test]
-    fn keys_need_every_tag_of_a_deployment() {
-        let d = |tags: &[&str]| Deployment {
-            id: Uuid::nil(),
-            model_name: "m".into(),
-            mode: Mode::Chat,
-            provider: ProviderKind::Openai,
-            style: ApiStyle::Chat,
-            upstream_model: "m".into(),
-            config: DeploymentConfig::default(),
-            connection: CredentialSettings::default(),
-            secrets: Secrets::default(),
-            weight: 1,
-            priority: 0,
-            rpm_limit: None,
-            tpm_limit: None,
-            timeout: Duration::from_secs(1),
-            pricing: Pricing::default(),
-            tags: tags.iter().map(|t| t.to_string()).collect(),
-            capabilities: Vec::new(),
-            project_ids: vec![],
-            catalog: None,
-        };
-        let key = |tags: &[&str]| VirtualKey {
-            id: Uuid::nil(),
-            name: "k".into(),
-            key_hash: vec![],
-            key_prefix: "gw-".into(),
-            scope: KeyScope::Inference,
-            project_id: None,
-            project_active: true,
-            allowed_models: vec![],
-            allowed_tags: tags.iter().map(|t| t.to_string()).collect(),
-            rpm_limit: None,
-            tpm_limit: None,
-            max_budget_usd: None,
-            budget_period: None,
-            spend_usd: 0.0,
-            spend_reset_at: None,
-            enabled: true,
-            expires_at: None,
-            metadata: serde_json::json!({}),
-            guardrail_ids: Vec::new(),
-            web_search: true,
-            prompt_logging: false,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
-        };
-        // No tags on the key: everything.
-        assert!(key(&[]).allows_deployment(&d(&["azure", "expensive"])));
-        // Tags on the key: every tag of the deployment, untagged deployments always.
-        assert!(key(&["azure", "cheap"]).allows_deployment(&d(&["azure", "cheap"])));
-        assert!(key(&["azure", "cheap"]).allows_deployment(&d(&["azure"])));
-        assert!(key(&["azure"]).allows_deployment(&d(&[])));
-        assert!(!key(&["azure"]).allows_deployment(&d(&["azure", "expensive"])));
-        assert!(!key(&["cheap"]).allows_deployment(&d(&["anthropic"])));
-        assert!(!key(&["cheap"]).allows_deployment(&d(&["anthropic", "expensive"])));
-        assert!(key(&["anthropic", "cheap", "expensive"]).allows_deployment(&d(&["anthropic", "expensive"])));
-
-        // Limited to projects: only keys in one of them, whatever their tags.
-        let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
-        let limited = |tags: &[&str]| Deployment { project_ids: vec![a, b], ..d(tags) };
-        let in_project = |p: Option<Uuid>, tags: &[&str]| VirtualKey { project_id: p, ..key(tags) };
-        assert!(in_project(Some(a), &[]).allows_deployment(&limited(&[])));
-        assert!(in_project(Some(b), &[]).allows_deployment(&limited(&["azure"])));
-        assert!(!in_project(Some(Uuid::from_u128(3)), &[]).allows_deployment(&limited(&[])));
-        assert!(!in_project(None, &[]).allows_deployment(&limited(&[])));
-        assert!(!in_project(None, &["azure"]).allows_deployment(&limited(&["azure"])));
-        // Tags still apply within the project.
-        assert!(!in_project(Some(a), &["cheap"]).allows_deployment(&limited(&["azure"])));
-        // Unlimited deployments stay open to keys in any project.
-        assert!(in_project(Some(a), &[]).allows_deployment(&d(&[])));
-    }
-
-    #[test]
-    fn long_context_tier_applies_above_threshold() {
-        let p = Pricing {
-            standard: Rates::new(3.0, 15.0, Some(0.3), None),
-            long_context: Some((200_000, Rates::new(6.0, 22.5, None, None))),
-            ..Default::default()
-        };
-        // 150K uncached + 50K cached = 200K: not above the threshold, standard rates.
-        let at = Usage { input_tokens: 150_000, cache_read_tokens: 50_000, output_tokens: 1_000, ..Default::default() };
-        assert!((p.cost(&at) - (0.45 + 0.015 + 0.015)).abs() < 1e-9);
-        // One more token: the whole request moves to the long-context tier (cache read defaults to long input).
-        let above = Usage { input_tokens: 150_001, ..at };
-        assert!((p.cost(&above) - (150_001.0 * 6.0 + 50_000.0 * 6.0 + 1_000.0 * 22.5) / 1e6).abs() < 1e-9);
-        // Without a tier, everything is standard.
-        let flat = Pricing { long_context: None, ..p };
-        assert_eq!(flat.rates_for(&above).input, 3.0);
-    }
-
-    #[test]
-    fn speech_voices() {
-        let voice = |id: &str| Voice { id: id.into(), name: None };
-        let listed = DeploymentConfig { voices: vec![voice("voice_478"), voice("voice_592")], ..Default::default() };
-        assert!(listed.speaks("voice_592") && !listed.speaks("alloy"));
-        assert_eq!(listed.default_voice(), Some("voice_478"));
-        // `*` lets other voices through; it is never the default.
-        let open = DeploymentConfig { voices: vec![voice("*"), voice("voice_478")], ..Default::default() };
-        assert!(open.speaks("anything") && open.default_voice() == Some("voice_478"));
-        // Without a list, any voice and the provider's default.
-        assert!(DeploymentConfig::default().speaks("alloy") && DeploymentConfig::default().default_voice().is_none());
-        assert!(listed.check().is_ok() && open.check().is_ok());
-        for bad in [vec![voice("a"), voice("a")], vec![voice(" a")], vec![voice("")], vec![voice("*")]] {
-            assert!(DeploymentConfig { voices: bad.clone(), ..Default::default() }.check().is_err(), "accepted {bad:?}");
-        }
-    }
-
-    #[test]
-    fn searches_are_priced_per_thousand() {
-        let p = Pricing { standard: Rates::new(1.0, 0.0, None, None), per_k_searches: 2.0, ..Default::default() };
-        let u = Usage { input_tokens: 1_000, search_units: 3, ..Default::default() };
-        assert!((p.cost(&u) - (0.001 + 0.006)).abs() < 1e-12);
-    }
-
-    #[test]
-    fn audio_is_priced_per_minute_and_per_character() {
-        let p =
-            Pricing { standard: Rates::new(2.0, 10.0, None, None), per_audio_minute: 0.006, per_m_characters: 15.0, ..Default::default() };
-        let heard = Usage { audio_seconds: 90, ..Default::default() };
-        assert!((p.cost(&heard) - 0.009).abs() < 1e-12);
-        let spoken = Usage { characters: 2_000, ..Default::default() };
-        assert!((p.cost(&spoken) - 0.03).abs() < 1e-12);
-        // Transcription models that report tokens are billed for them.
-        let tokens = Usage { input_tokens: 1_000, output_tokens: 100, ..Default::default() };
-        assert!((p.cost(&tokens) - 0.003).abs() < 1e-12);
-    }
-}
-
 /// A deployment ready for routing, with credentials decrypted and resolved.
 #[derive(Debug)]
 pub struct Deployment {
@@ -1310,4 +1097,217 @@ fn normalize_names(names: Vec<String>, what: &str) -> Result<Vec<String>, String
         return Err(format!("at most 20 {plural}"));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::Usage;
+
+    #[test]
+    fn routes_read_both_shapes() {
+        let pool: Route = serde_json::from_value(serde_json::json!({
+            "name": "Complex", "description": "hard ones",
+            "models": [{ "model": "luna" }, { "model": "sonnet", "reasoning_effort": "high" }]
+        }))
+        .unwrap();
+        assert_eq!(pool.models[1].reasoning_effort, Some(ReasoningEffort::High));
+        // As stored and exported before routes had several models.
+        let single: Route = serde_json::from_value(serde_json::json!({ "model": "luna", "description": "d" })).unwrap();
+        assert_eq!((single.name.as_str(), single.model_names().collect::<Vec<_>>()), ("luna", vec!["luna"]));
+        // Written back in the new shape, without an unset effort.
+        assert_eq!(
+            serde_json::to_value(&single).unwrap(),
+            serde_json::json!({ "name": "luna", "description": "d", "models": [{ "model": "luna" }] })
+        );
+        assert!(serde_json::from_value::<Route>(serde_json::json!({ "name": "x", "description": "d", "models": [], "extra": 1 })).is_err());
+    }
+
+    #[test]
+    fn modes_pick_their_protocol() {
+        assert_eq!(Mode::Decision.style(ProviderKind::Typesafe, None), Ok(ApiStyle::Systemone));
+        assert_eq!(Mode::Decision.style(ProviderKind::Azure, None), Ok(ApiStyle::Systemone));
+        assert_eq!(Mode::Embedding.style(ProviderKind::Openai, None), Ok(ApiStyle::Embeddings));
+        assert_eq!(Mode::Chat.style(ProviderKind::Azure, None), Ok(ApiStyle::Chat));
+        assert!(Mode::Chat.style(ProviderKind::Typesafe, None).is_err());
+        assert_eq!(Mode::Embedding.style(ProviderKind::Bedrock, None), Ok(ApiStyle::Embeddings));
+        assert!(Mode::Embedding.style(ProviderKind::Anthropic, None).is_err());
+        assert!(Mode::Decision.style(ProviderKind::Openai, None).is_err());
+        assert!(Mode::Chat.style(ProviderKind::Openai, Some(ApiStyle::Embeddings)).is_err());
+        assert_eq!(Mode::Chat.style(ProviderKind::Vertex, Some(ApiStyle::Anthropic)), Ok(ApiStyle::Anthropic));
+        assert_eq!(Mode::Embedding.style(ProviderKind::Mistral, None), Ok(ApiStyle::Embeddings));
+        assert!(Mode::Chat.style(ProviderKind::Gemini, Some(ApiStyle::Responses)).is_err());
+        assert!(Mode::Decision.style(ProviderKind::Vertex, None).is_err());
+    }
+
+    #[test]
+    fn deployment_config_checks() {
+        let with = |svc: Option<&str>, header: Option<&str>| DeploymentConfig {
+            aws_service: svc.map(str::to_string),
+            headers: header.map(|h| BTreeMap::from([(h.to_string(), "v".to_string())])).unwrap_or_default(),
+            ..Default::default()
+        };
+        for ok in [None, Some("bedrock"), Some("bedrock-mantle"), Some("bedrock-agent-runtime")] {
+            assert!(with(ok, None).check().is_ok(), "{ok:?}");
+        }
+        for bad in ["sts", "s3", "iam", "bedrock-", "bedrockx", "bedrock-Mantle", "bedrock--x"] {
+            assert!(with(Some(bad), None).check().is_err(), "{bad}");
+        }
+        for ok in ["x-custom", "OpenAI-Organization", "x-ms-useragent", "anthropic-beta", "x-goog-user-project"] {
+            assert!(with(None, Some(ok)).check().is_ok(), "{ok}");
+        }
+        for bad in ["Host", "content-length", "Transfer-Encoding", "x-amz-security-token", "proxy-authorization"] {
+            assert!(with(None, Some(bad)).check().is_err(), "{bad}");
+            assert!(with(None, Some(bad)).check_stored().is_err(), "{bad}");
+        }
+        // Credentials are refused on save, but configs saved before keep loading.
+        for secret in ["Authorization", "x-api-key", "api-key", "Ocp-Apim-Subscription-Key", "X-Auth-Token", "Cookie", "x-client-secret"] {
+            let c = with(None, Some(secret));
+            assert!(c.check().is_err(), "{secret}");
+            assert!(c.check_stored().is_ok(), "{secret}");
+            assert_eq!(c.credential_headers().collect::<Vec<_>>(), [secret]);
+            assert_eq!(c.redacted().headers[secret], REDACTED);
+        }
+        assert_eq!(with(None, Some("x-custom")).redacted().headers["x-custom"], "v");
+    }
+
+    #[test]
+    fn tags_normalize() {
+        let t = normalize_tags(vec![" Azure ".into(), "cheap".into(), "azure".into(), "".into()]).unwrap();
+        assert_eq!(t, ["azure", "cheap"]);
+        assert!(normalize_tags(vec!["two words".into()]).is_err());
+        assert!(normalize_tags((0..21).map(|i| format!("t{i}")).collect()).is_err());
+        assert_eq!(normalize_capabilities(vec![" EU-Hosted ".into(), "coding".into()]).unwrap(), ["coding", "eu-hosted"]);
+        let err = normalize_capabilities(vec!["long context".into()]).unwrap_err();
+        assert!(err.starts_with("capability 'long context'"), "{err}");
+    }
+
+    #[test]
+    fn keys_need_every_tag_of_a_deployment() {
+        let d = |tags: &[&str]| Deployment {
+            id: Uuid::nil(),
+            model_name: "m".into(),
+            mode: Mode::Chat,
+            provider: ProviderKind::Openai,
+            style: ApiStyle::Chat,
+            upstream_model: "m".into(),
+            config: DeploymentConfig::default(),
+            connection: CredentialSettings::default(),
+            secrets: Secrets::default(),
+            weight: 1,
+            priority: 0,
+            rpm_limit: None,
+            tpm_limit: None,
+            timeout: Duration::from_secs(1),
+            pricing: Pricing::default(),
+            tags: tags.iter().map(|t| t.to_string()).collect(),
+            capabilities: Vec::new(),
+            project_ids: vec![],
+            catalog: None,
+        };
+        let key = |tags: &[&str]| VirtualKey {
+            id: Uuid::nil(),
+            name: "k".into(),
+            key_hash: vec![],
+            key_prefix: "gw-".into(),
+            scope: KeyScope::Inference,
+            project_id: None,
+            project_active: true,
+            allowed_models: vec![],
+            allowed_tags: tags.iter().map(|t| t.to_string()).collect(),
+            rpm_limit: None,
+            tpm_limit: None,
+            max_budget_usd: None,
+            budget_period: None,
+            spend_usd: 0.0,
+            spend_reset_at: None,
+            enabled: true,
+            expires_at: None,
+            metadata: serde_json::json!({}),
+            guardrail_ids: Vec::new(),
+            web_search: true,
+            prompt_logging: false,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        // No tags on the key: everything.
+        assert!(key(&[]).allows_deployment(&d(&["azure", "expensive"])));
+        // Tags on the key: every tag of the deployment, untagged deployments always.
+        assert!(key(&["azure", "cheap"]).allows_deployment(&d(&["azure", "cheap"])));
+        assert!(key(&["azure", "cheap"]).allows_deployment(&d(&["azure"])));
+        assert!(key(&["azure"]).allows_deployment(&d(&[])));
+        assert!(!key(&["azure"]).allows_deployment(&d(&["azure", "expensive"])));
+        assert!(!key(&["cheap"]).allows_deployment(&d(&["anthropic"])));
+        assert!(!key(&["cheap"]).allows_deployment(&d(&["anthropic", "expensive"])));
+        assert!(key(&["anthropic", "cheap", "expensive"]).allows_deployment(&d(&["anthropic", "expensive"])));
+
+        // Limited to projects: only keys in one of them, whatever their tags.
+        let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let limited = |tags: &[&str]| Deployment { project_ids: vec![a, b], ..d(tags) };
+        let in_project = |p: Option<Uuid>, tags: &[&str]| VirtualKey { project_id: p, ..key(tags) };
+        assert!(in_project(Some(a), &[]).allows_deployment(&limited(&[])));
+        assert!(in_project(Some(b), &[]).allows_deployment(&limited(&["azure"])));
+        assert!(!in_project(Some(Uuid::from_u128(3)), &[]).allows_deployment(&limited(&[])));
+        assert!(!in_project(None, &[]).allows_deployment(&limited(&[])));
+        assert!(!in_project(None, &["azure"]).allows_deployment(&limited(&["azure"])));
+        // Tags still apply within the project.
+        assert!(!in_project(Some(a), &["cheap"]).allows_deployment(&limited(&["azure"])));
+        // Unlimited deployments stay open to keys in any project.
+        assert!(in_project(Some(a), &[]).allows_deployment(&d(&[])));
+    }
+
+    #[test]
+    fn long_context_tier_applies_above_threshold() {
+        let p = Pricing {
+            standard: Rates::new(3.0, 15.0, Some(0.3), None),
+            long_context: Some((200_000, Rates::new(6.0, 22.5, None, None))),
+            ..Default::default()
+        };
+        // 150K uncached + 50K cached = 200K: not above the threshold, standard rates.
+        let at = Usage { input_tokens: 150_000, cache_read_tokens: 50_000, output_tokens: 1_000, ..Default::default() };
+        assert!((p.cost(&at) - (0.45 + 0.015 + 0.015)).abs() < 1e-9);
+        // One more token: the whole request moves to the long-context tier (cache read defaults to long input).
+        let above = Usage { input_tokens: 150_001, ..at };
+        assert!((p.cost(&above) - (150_001.0 * 6.0 + 50_000.0 * 6.0 + 1_000.0 * 22.5) / 1e6).abs() < 1e-9);
+        // Without a tier, everything is standard.
+        let flat = Pricing { long_context: None, ..p };
+        assert_eq!(flat.rates_for(&above).input, 3.0);
+    }
+
+    #[test]
+    fn speech_voices() {
+        let voice = |id: &str| Voice { id: id.into(), name: None };
+        let listed = DeploymentConfig { voices: vec![voice("voice_478"), voice("voice_592")], ..Default::default() };
+        assert!(listed.speaks("voice_592") && !listed.speaks("alloy"));
+        assert_eq!(listed.default_voice(), Some("voice_478"));
+        // `*` lets other voices through; it is never the default.
+        let open = DeploymentConfig { voices: vec![voice("*"), voice("voice_478")], ..Default::default() };
+        assert!(open.speaks("anything") && open.default_voice() == Some("voice_478"));
+        // Without a list, any voice and the provider's default.
+        assert!(DeploymentConfig::default().speaks("alloy") && DeploymentConfig::default().default_voice().is_none());
+        assert!(listed.check().is_ok() && open.check().is_ok());
+        for bad in [vec![voice("a"), voice("a")], vec![voice(" a")], vec![voice("")], vec![voice("*")]] {
+            assert!(DeploymentConfig { voices: bad.clone(), ..Default::default() }.check().is_err(), "accepted {bad:?}");
+        }
+    }
+
+    #[test]
+    fn searches_are_priced_per_thousand() {
+        let p = Pricing { standard: Rates::new(1.0, 0.0, None, None), per_k_searches: 2.0, ..Default::default() };
+        let u = Usage { input_tokens: 1_000, search_units: 3, ..Default::default() };
+        assert!((p.cost(&u) - (0.001 + 0.006)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn audio_is_priced_per_minute_and_per_character() {
+        let p =
+            Pricing { standard: Rates::new(2.0, 10.0, None, None), per_audio_minute: 0.006, per_m_characters: 15.0, ..Default::default() };
+        let heard = Usage { audio_seconds: 90, ..Default::default() };
+        assert!((p.cost(&heard) - 0.009).abs() < 1e-12);
+        let spoken = Usage { characters: 2_000, ..Default::default() };
+        assert!((p.cost(&spoken) - 0.03).abs() < 1e-12);
+        // Transcription models that report tokens are billed for them.
+        let tokens = Usage { input_tokens: 1_000, output_tokens: 100, ..Default::default() };
+        assert!((p.cost(&tokens) - 0.003).abs() < 1e-12);
+    }
 }

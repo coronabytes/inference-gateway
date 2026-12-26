@@ -8801,6 +8801,18 @@
                 "null"
               ]
             }
+          },
+          {
+            "name": "x-gateway-deployment",
+            "in": "header",
+            "description": "The id of the deployment that must serve the request, one of the model's that the key may use. No other is tried when it fails. Not for auto routers.",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
           }
         ],
         "requestBody": {
@@ -9091,6 +9103,18 @@
             "name": "x-gateway-labels",
             "in": "header",
             "description": "Up to 5 labels for the request log and metrics, as comma-separated `key=value` pairs, such as `tenant=0192…,feature=core`. Keys are letters, digits, `_`, `-` and `.`; values are printable ASCII without commas. Keys and values are shorter than 128 characters. Invalid labels are refused with `400`.",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "x-gateway-deployment",
+            "in": "header",
+            "description": "The id of the deployment that must serve the request, one of the model's that the key may use. No other is tried when it fails. Not for auto routers.",
             "required": false,
             "schema": {
               "type": [
@@ -9683,6 +9707,18 @@
             "name": "x-gateway-labels",
             "in": "header",
             "description": "Up to 5 labels for the request log and metrics, as comma-separated `key=value` pairs, such as `tenant=0192…,feature=core`. Keys are letters, digits, `_`, `-` and `.`; values are printable ASCII without commas. Keys and values are shorter than 128 characters. Invalid labels are refused with `400`.",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "x-gateway-deployment",
+            "in": "header",
+            "description": "The id of the deployment that must serve the request, one of the model's that the key may use. No other is tried when it fails. Not for auto routers.",
             "required": false,
             "schema": {
               "type": [
@@ -15438,6 +15474,26 @@
         ],
         "description": "Someone who signed in, with the projects they work in (users only; admins see every project)."
       },
+      "PlaygroundDeployment": {
+        "type": "object",
+        "required": [
+          "id",
+          "provider",
+          "upstream_model"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "provider": {
+            "$ref": "#/components/schemas/ProviderKind"
+          },
+          "upstream_model": {
+            "type": "string"
+          }
+        }
+      },
       "PlaygroundGuardrail": {
         "type": "object",
         "required": [
@@ -15487,6 +15543,13 @@
           "realtime": {
             "type": "boolean",
             "description": "Transcription: a realtime model, streamed to over `/playground/realtime`."
+          },
+          "deployments": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PlaygroundDeployment"
+            },
+            "description": "Chat: the deployments a request may be forced to with `x-gateway-deployment`, when there\nis more than one."
           }
         }
       },
@@ -15878,7 +15941,7 @@
       },
       "ProviderAnswer": {
         "type": "object",
-        "description": "The provider's answer, in the API's own format: a JSON object, or server-sent events when\nstreaming. Responses carry `x-request-id`, and routed ones `x-gateway-routed-model` and\n`x-gateway-route`."
+        "description": "The provider's answer, in the API's own format: a JSON object, or server-sent events when\nstreaming. Responses carry `x-request-id`, and routed ones `x-gateway-routed-model` and\n`x-gateway-route`. The chat endpoints name the deployment that answered in\n`x-gateway-deployment`."
       },
       "ProviderKind": {
         "type": "string",

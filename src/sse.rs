@@ -1,11 +1,30 @@
 //! Incremental server-sent events parser for upstream streams.
 
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SseEvent {
     pub event: Option<String>,
     pub data: String,
+}
+
+/// Events as they go over the wire.
+pub fn encode(events: &[SseEvent]) -> Bytes {
+    let mut out = String::new();
+    for e in events {
+        if let Some(name) = &e.event {
+            out.push_str("event: ");
+            out.push_str(name);
+            out.push('\n');
+        }
+        for line in e.data.split('\n') {
+            out.push_str("data: ");
+            out.push_str(line);
+            out.push('\n');
+        }
+        out.push('\n');
+    }
+    Bytes::from(out)
 }
 
 /// Bytes one event may hold while it arrives: its unfinished line and its data so far.

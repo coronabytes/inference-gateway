@@ -4713,6 +4713,12 @@ export interface components {
         PersonView: components["schemas"]["AdminUserRow"] & {
             projects: string[];
         };
+        PlaygroundDeployment: {
+            /** Format: uuid */
+            id: string;
+            provider: components["schemas"]["ProviderKind"];
+            upstream_model: string;
+        };
         PlaygroundGuardrail: {
             name: string;
             /** @description Set on the key or its project: every request goes through it. */
@@ -4729,6 +4735,11 @@ export interface components {
             voices?: components["schemas"]["Voice"][];
             /** @description Transcription: a realtime model, streamed to over `/playground/realtime`. */
             realtime?: boolean;
+            /**
+             * @description Chat: the deployments a request may be forced to with `x-gateway-deployment`, when there
+             *     is more than one.
+             */
+            deployments?: components["schemas"]["PlaygroundDeployment"][];
         };
         /**
          * @description What the playground offers for a key: the models it may call, the guardrails a request may
@@ -4868,7 +4879,8 @@ export interface components {
         /**
          * @description The provider's answer, in the API's own format: a JSON object, or server-sent events when
          *     streaming. Responses carry `x-request-id`, and routed ones `x-gateway-routed-model` and
-         *     `x-gateway-route`.
+         *     `x-gateway-route`. The chat endpoints name the deployment that answered in
+         *     `x-gateway-deployment`.
          */
         ProviderAnswer: Record<string, unknown>;
         /** @enum {string} */
@@ -10694,6 +10706,8 @@ export interface operations {
             header?: {
                 /** @description Up to 5 labels for the request log and metrics, as comma-separated `key=value` pairs, such as `tenant=0192…,feature=core`. Keys are letters, digits, `_`, `-` and `.`; values are printable ASCII without commas. Keys and values are shorter than 128 characters. Invalid labels are refused with `400`. */
                 "x-gateway-labels"?: string | null;
+                /** @description The id of the deployment that must serve the request, one of the model's that the key may use. No other is tried when it fails. Not for auto routers. */
+                "x-gateway-deployment"?: string | null;
             };
             path?: never;
             cookie?: never;
@@ -10893,6 +10907,8 @@ export interface operations {
             header?: {
                 /** @description Up to 5 labels for the request log and metrics, as comma-separated `key=value` pairs, such as `tenant=0192…,feature=core`. Keys are letters, digits, `_`, `-` and `.`; values are printable ASCII without commas. Keys and values are shorter than 128 characters. Invalid labels are refused with `400`. */
                 "x-gateway-labels"?: string | null;
+                /** @description The id of the deployment that must serve the request, one of the model's that the key may use. No other is tried when it fails. Not for auto routers. */
+                "x-gateway-deployment"?: string | null;
             };
             path?: never;
             cookie?: never;
@@ -11287,6 +11303,8 @@ export interface operations {
             header?: {
                 /** @description Up to 5 labels for the request log and metrics, as comma-separated `key=value` pairs, such as `tenant=0192…,feature=core`. Keys are letters, digits, `_`, `-` and `.`; values are printable ASCII without commas. Keys and values are shorter than 128 characters. Invalid labels are refused with `400`. */
                 "x-gateway-labels"?: string | null;
+                /** @description The id of the deployment that must serve the request, one of the model's that the key may use. No other is tried when it fails. Not for auto routers. */
+                "x-gateway-deployment"?: string | null;
             };
             path?: never;
             cookie?: never;
