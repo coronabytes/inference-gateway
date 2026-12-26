@@ -60,6 +60,17 @@ pub(crate) struct PlaygroundModel {
     /// Transcription: a realtime model, streamed to over `/playground/realtime`.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     realtime: bool,
+    /// Chat: the deployments a request may be forced to with `x-gateway-deployment`, when there
+    /// is more than one.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    deployments: Vec<PlaygroundDeployment>,
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+pub(crate) struct PlaygroundDeployment {
+    id: Uuid,
+    provider: crate::model::ProviderKind,
+    upstream_model: String,
 }
 
 #[derive(Serialize, utoipa::ToSchema)]
@@ -107,7 +118,18 @@ pub(super) async fn playground_options(
             }
             let realtime =
                 mode == Mode::Transcription && crate::api::models::deployments(&snap, Some(key), name).iter().any(|d| d.config.realtime);
-            PlaygroundModel { name: name.clone(), mode, router, web_search, voices, realtime }
+            let mut deployments = Vec::new();
+            if mode == Mode::Chat && !router {
+                let ds = crate::api::models::deployments(&snap, Some(key), name);
+                if ds.len() > 1 {
+                    deployments.extend(ds.iter().map(|d| PlaygroundDeployment {
+                        id: d.id,
+                        provider: d.provider,
+                        upstream_model: d.upstream_model.clone(),
+                    }));
+                }
+            }
+            PlaygroundModel { name: name.clone(), mode, router, web_search, voices, realtime, deployments }
         })
         .collect();
     let project = key.project_id.and_then(|p| snap.projects.get(&p));

@@ -274,11 +274,16 @@ mod schemas {
 
     /// The provider's answer, in the API's own format: a JSON object, or server-sent events when
     /// streaming. Responses carry `x-request-id`, and routed ones `x-gateway-routed-model` and
-    /// `x-gateway-route`.
+    /// `x-gateway-route`. The chat endpoints name the deployment that answered in
+    /// `x-gateway-deployment`.
     #[derive(ToSchema)]
     #[schema(value_type = Object)]
     pub struct ProviderAnswer(Value);
 }
+
+/// The `x-gateway-deployment` header of the chat endpoints.
+pub(crate) const DEPLOYMENT_HEADER: &str = "The id of the deployment that must serve the request, one of the model's that the key may use. \
+    No other is tried when it fails. Not for auto routers.";
 
 /// The `x-gateway-labels` header, as the inference endpoints describe it.
 pub(crate) const LABELS_HEADER: &str = "Up to 5 labels for the request log and metrics, as comma-separated `key=value` pairs, \

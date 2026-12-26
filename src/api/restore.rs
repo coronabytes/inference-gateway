@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use super::Inbound;
 use crate::{
     pseudonyms::{Holdback, Pseudonyms},
-    sse::{SseEvent, SseParser},
+    sse::{SseEvent, SseParser, encode},
 };
 
 /// The most a full answer may hold to be restored; a larger one passes as it came.
@@ -93,24 +93,6 @@ fn restore_strings(v: &mut Value, p: &Pseudonyms) {
         }
         _ => {}
     }
-}
-
-fn encode(events: &[SseEvent]) -> Bytes {
-    let mut out = String::new();
-    for e in events {
-        if let Some(name) = &e.event {
-            out.push_str("event: ");
-            out.push_str(name);
-            out.push('\n');
-        }
-        for line in e.data.split('\n') {
-            out.push_str("data: ");
-            out.push_str(line);
-            out.push('\n');
-        }
-        out.push('\n');
-    }
-    Bytes::from(out)
 }
 
 /// Restores a stream's events, in the client's API.

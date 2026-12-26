@@ -339,7 +339,7 @@ impl SseHandler for ChatHandler {
             }
             if let Some(fr) = choice.get("finish_reason").and_then(Value::as_str) {
                 self.finish = Some(match fr {
-                    "length" => StopReason::MaxTokens,
+                    "length" | "model_length" => StopReason::MaxTokens,
                     "tool_calls" | "function_call" => StopReason::ToolUse,
                     "content_filter" => StopReason::ContentFilter,
                     _ => StopReason::EndTurn,
