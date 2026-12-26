@@ -183,9 +183,9 @@ fn totals(t: Option<&db::LogTotals>) -> Totals {
         cache_read_tokens: t.cache_read_tokens,
         cache_write_tokens: t.cache_write_tokens,
         cost_usd: t.cost_usd,
-        avg_latency_ms: (t.requests > 0).then(|| t.latency_ms_sum as f64 / t.requests as f64),
+        avg_latency_ms: (t.requests > 0).then_some(t.latency_ms_sum as f64 / t.requests as f64),
         p95_latency_ms: t.p95_latency_ms,
-        avg_ttft_ms: (t.ttft_count > 0).then(|| t.ttft_ms_sum as f64 / t.ttft_count as f64),
+        avg_ttft_ms: (t.ttft_count > 0).then_some(t.ttft_ms_sum as f64 / t.ttft_count as f64),
     }
 }
 
@@ -289,7 +289,7 @@ fn series_json(stamps: &[i64], buckets: &HashMap<i64, &db::LogTotals>) -> Vec<Va
                 "input_tokens": b.input_tokens + b.cache_read_tokens + b.cache_write_tokens,
                 "output_tokens": b.output_tokens,
                 "cost_usd": b.cost_usd,
-                "avg_latency_ms": (b.requests > 0).then(|| b.latency_ms_sum as f64 / b.requests as f64),
+                "avg_latency_ms": (b.requests > 0).then_some(b.latency_ms_sum as f64 / b.requests as f64),
             }),
             None => json!({
                 "ts": ts, "requests": 0, "errors": 0, "input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0,
