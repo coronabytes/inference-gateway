@@ -12,7 +12,7 @@ COPY ui/ ./
 RUN bun run build
 
 # --- gateway (static musl binary) ---------------------------------------------
-FROM rust:1.100-alpine@sha256:18f976945a72e7862f00f6aa3b3c96e4abb0db4316dbb098498b0eb1b936c915 AS build
+FROM rust:1.100-alpine@sha256:1906bb6dd3d6de828a5b0707f06fb35c1f1de4e79c3bceb0193df54e7caa6d32 AS build
 RUN apk add --no-cache musl-dev cmake make perl clang
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
